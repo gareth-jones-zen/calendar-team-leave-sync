@@ -336,6 +336,14 @@ public sealed partial class Config
         {
             throw new PyValueError($"{full}: {error.Message}");
         }
+        try
+        {
+            WinBackground.Settling.Configure(read.Raw, full);   // settle_minutes (1.15.0): the window after a wake or logon
+        }
+        catch (FormatException error)
+        {
+            throw new PyValueError(error.Message, error);
+        }
         return Parse(read.Raw, full, read.Env);   // paths expand with the base's [paths] first
     }
 
@@ -345,7 +353,7 @@ public sealed partial class Config
     [
         "login_hint", "tenant", "msal_cache", "state_file", "log_file", "after_run", "days_ahead", "long_range_months_ahead", "max_deletes",
         "every_minutes", "hours", "weekdays", "time_zone", "people_first", "types", "titles", "event", "names", "approvals",
-        "review", "leave_left", "journal_file",
+        "review", "leave_left", "journal_file", WinBackground.Settling.SettingName,
     ];
 
     /// <summary>parse(raw, path): the settings from a TOML table, checked as Python checks them.</summary>

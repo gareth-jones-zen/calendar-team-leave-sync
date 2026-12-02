@@ -81,7 +81,7 @@ public static class Runner
         Directory.CreateDirectory(Path.GetDirectoryName(config.StateFile)!);
         var temp = PyBits.WithSuffix(config.StateFile, ".tmp");
         PyStr.WriteText(temp, PyJson.Dump(state, indent: 1));
-        File.Move(temp, config.StateFile, overwrite: true);
+        AtomicFile.Replace(temp, config.StateFile, "calendar-team-leave-sync's state");   // retried while another program has it open, then named
     }
 
     /// <summary>in_hours(): a scheduled run outside [schedule]'s hours, days or end_date does nothing.</summary>
@@ -171,14 +171,32 @@ public static class Runner
     public const string UnconfirmedNote =
         " (the next run reads the calendar back and finds the entry by its absence id if it was made, so it isn't made twice)";
 
+    /// <summary>Where a scheduled run learns of the last wake or logon (<see cref="Settle"/>): the machine's when null.
+    /// Tests set their own, so a run never depends on when the test machine woke.</summary>
+    public static Settling? SettleSource { get; set; }
+
+    /// <summary>The words FailureText adds to a failure's log line: " (in TeamLeave.Runner.SaveState)" for an access
+    /// denied or sharing error that names no file; "" otherwise.</summary>
+    internal static string Origin(Exception error)
+    {
+        var plain = $"{error.GetType().Name}: {error.Message}";
+        var line = FailureText.Line(error);
+        return line.Length > plain.Length && line.StartsWith(plain, StringComparison.Ordinal) ? line[plain.Length..] : "";
+    }
+
     /// <summary>run(): a locked sync with the state kept and problems notified (when scheduled). Returns the report, or
     /// null if a scheduled run fell outside working hours. Re-throws the error after recording it.
     /// <para>The door decides what a run may write; a dry run is always given a refusing one by the command line. With
-    /// a journal door the hook is never run, because nothing really changed.</para></summary>
+    /// a journal door the hook is never run, because nothing really changed.</para>
+    /// <para><b>A scheduled run just after a wake or logon</b> (1.15.0): a transient failure (a sign-in, the network,
+    /// Edge not ready, a file lock) inside the settling window (settle_minutes, default 5) is retried in the same run
+    /// after 15 s, then every 30 s, logged as held and neither counted nor notified; only the first try after the
+    /// window counts, and its notification says " (also failing since 08:44, just after waking)". Each try opens and
+    /// closes People First (and its Edge profile) itself; the run lock stays held, so a second sync waits.</para></summary>
     public static JsonObject? Run(Config config, IGraph graph, WriteDoor door, LeaveReader read, Action<string> log,
         bool dryRun = false, bool adopt = false, bool hook = false, bool scheduled = false, long? maxDeletes = null,
         Func<DateTime>? now = null, DateOnly? today = null, Action<string, IEnumerable<string>>? alert = null, HookRunner? runner = null,
-        PeopleFirstOpener? open = null)
+        PeopleFirstOpener? open = null, SettleOptions? settle = null)
     {
         now ??= () => DateTime.Now;
         alert ??= Toast.Notify;
@@ -194,8 +212,11 @@ public static class Runner
             var state = LoadState(config);
             try
             {
-                report = SyncOnce(config, graph, door, read, today ?? DateOnly.FromDateTime(now()), log, dryRun, adopt, maxDeletes,
-                    open, state, now(), alert);
+                JsonObject Once() => SyncOnce(config, graph, door, read, today ?? DateOnly.FromDateTime(now()), log, dryRun, adopt,
+                    maxDeletes, open, state, now(), alert);
+                report = scheduled
+                    ? Settle.Run(Once, log, settle ?? new SettleOptions { What = "sync", Settling = SettleSource })
+                    : Once();
             }
             catch (Exception error)
             {
@@ -204,7 +225,7 @@ public static class Runner
                 state["failures"] = Increment(state["failures"]);
                 state["last_error"] = $"{PyBits.TypeName(error)}: {message}";
                 state["last_run"] = PyTime.Iso(Seconds(now()), "seconds");
-                log($"sync failed ({kind}): {message}" + (kind == "unconfirmed" ? UnconfirmedNote : ""));
+                log($"sync failed ({kind}): {message}{Origin(error)}" + (kind == "unconfirmed" ? UnconfirmedNote : "") + Settle.Note(error));
                 var failures = state["failures"];
                 var due = kind is "sign-in" or "safety" || AtLeast(failures, FailuresBeforeNotice);
                 var notified = state.TryGetPropertyValue("notified", out var n) ? n : null;
@@ -217,7 +238,7 @@ public static class Runner
                         "unconfirmed" => $"calendar-team-leave-sync couldn't confirm a calendar entry {Py.Str(failures)} runs in a row: it may have gone",
                         _ => $"calendar-team-leave-sync has failed {Py.Str(failures)} times in a row",
                     };
-                    alert(title, [PyStr.Head(PyBits.Text(error), 400)]);
+                    alert(title, [PyStr.Head(PyBits.Text(error), 400) + Settle.Note(error)]);
                     state["notified"] = kind;
                 }
                 if (!dryRun)

@@ -303,6 +303,11 @@ max_attempts = 8                  # a sync every 15 minutes: two hours to catch 
 `sync --hook --scheduled` as you, with no window and no admin rights, when `[schedule]` says. One run at a time
 per settings file. `autostart status` and `calendar-team-leave-sync status` say how it's going.
 
+The task lives in Task Scheduler's `\right-hand\<your username>\` folder (1.15.0; one registered earlier keeps
+working in the root until the next `autostart on` moves it), and `autostart on` or `off` changes only a task that
+runs this copy's exe, so a test copy can't replace or remove the installed one's. With `RIGHT_HAND_TASKS=off` set,
+`autostart` changes nothing (for test machines).
+
 ### `[schedule]`
 
 When it runs is background-tools-lib's shared `[schedule]` table (the library's README, "[schedule]: the shared
@@ -324,6 +329,14 @@ are the old form: still read (each run logs a line asking to move them), but not
 Graph failing three runs in a row, or a safety stop. The next success clears it. A calendar entry Graph didn't
 confirm (see [Writes, and dry runs](#writes-and-dry-runs)) counts as a failure, logged as `sync failed
 (unconfirmed)`, and is notified on the third in a row as "couldn't confirm a calendar entry ... it may have gone".
+
+**Quieter just after a wake (1.15.0).** A scheduled run that fails in the first minutes after the laptop wakes or
+you log on, for a reason that passes by itself (People First's or Microsoft's sign-in not ready, the network, Edge
+not ready, a file held open), isn't counted or notified: the log says `settle: held, not notified: ...`, and the run
+tries again after 15 seconds, then every 30 seconds. Only a failure still there once the window has passed is
+notified, with "(also failing since 08:44, just after waking)". The window is **`settle_minutes`** (top level,
+usually in the base file; a whole number from 0 to 60, **default 5**, 0 turns it off). People First's sign-in gets 45
+seconds per try inside the window instead of 3 minutes. A held line in the log is the retry working, not a fault.
 
 ## After-run hook
 
@@ -450,6 +463,7 @@ login_hint = "you@example.com"
 tenant = "organizations"          # or your tenant id
 msal_cache = "..."                # share another tool's Microsoft sign-in
 journal_file = "..."              # the shared activity journal (1.14.0; usually from the base file)
+settle_minutes = 5                # quiet retries for this long after a wake or logon (1.15.0; 0 to 60, 0 off; usually from the base file)
 after_run = ["powershell", "-File", "hook.ps1"]
 days_ahead = 365                  # how far ahead to copy leave; if unset, long_range_months_ahead (calendar months,
                                   # usually from the base file, shared with other tools), else 365 days
