@@ -339,7 +339,10 @@ tries again after 15 seconds, then every 30 seconds. Only a failure still there 
 notified, with "(also failing since 08:44, just after waking)". The window is **`settle_minutes`** (top level,
 usually in the base file; a whole number from 0 to 60, **default 5**, 0 turns it off). People First's sign-in gets 45
 seconds per try inside the window instead of 3 minutes, and Graph's own tries wait at most a minute for a
-`Retry-After` (1.15.2). A held line in the log is the retry working, not a fault.
+`Retry-After` (1.15.2). A held line in the log is the retry working, not a fault. From 1.15.3 that throttling is
+mostly avoided: at most three Outlook requests are in flight at once across all the tools (background-tools-lib's
+cap; Exchange allows about four per app per mailbox), so the calendar reads and writes each wait for a slot, held for
+the call alone; a wait over 5 seconds is logged, and after 2 minutes the call goes ahead anyway.
 
 ## After-run hook
 
