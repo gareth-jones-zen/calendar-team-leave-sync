@@ -333,11 +333,13 @@ confirm (see [Writes, and dry runs](#writes-and-dry-runs)) counts as a failure, 
 
 **Quieter just after a wake (1.15.0).** A scheduled run that fails in the first minutes after the laptop wakes or
 you log on, for a reason that passes by itself (People First's or Microsoft's sign-in not ready, the network, Edge
-not ready, a file held open), isn't counted or notified: the log says `settle: held, not notified: ...`, and the run
+not ready, a file held open, or, from 1.15.2, Graph throttling: a 429, or a 503 with a `Retry-After`, as every tool
+runs at once on a wake), isn't counted or notified: the log says `settle: held, not notified: ...`, and the run
 tries again after 15 seconds, then every 30 seconds. Only a failure still there once the window has passed is
 notified, with "(also failing since 08:44, just after waking)". The window is **`settle_minutes`** (top level,
 usually in the base file; a whole number from 0 to 60, **default 5**, 0 turns it off). People First's sign-in gets 45
-seconds per try inside the window instead of 3 minutes. A held line in the log is the retry working, not a fault.
+seconds per try inside the window instead of 3 minutes, and Graph's own tries wait at most a minute for a
+`Retry-After` (1.15.2). A held line in the log is the retry working, not a fault.
 
 ## After-run hook
 

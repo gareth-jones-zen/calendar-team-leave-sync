@@ -42,8 +42,8 @@ public sealed class SettleTests
         },
     };
 
-    private void Go(LeaveReader read, DateTime? wake) =>
-        Runner.Run(c, graph, WriteDoor.Live(graph, "Europe/London"), read, logged.Add, scheduled: true,
+    private void Go(LeaveReader read, DateTime? wake, IGraph? through = null) =>
+        Runner.Run(c, through ?? graph, WriteDoor.Live(through ?? graph, "Europe/London"), read, logged.Add, scheduled: true,
             now: () => new DateTime(2026, 11, 30, 9, 5, 0), today: new DateOnly(2026, 11, 30),
             alert: (title, lines) => alerts.Add((title, lines.ToList())), settle: Settle(wake));
 
@@ -61,6 +61,42 @@ public sealed class SettleTests
         Assert.Empty(alerts);
         Assert.Equal(0, Py.Int(Runner.LoadState(c)["failures"]));
         Assert.Contains(logged, line => line.StartsWith("settle: held, not notified: sync failed 40 s after waking", StringComparison.Ordinal));
+        Assert.Contains(logged, line => line.StartsWith("settle: sync worked on try 3", StringComparison.Ordinal));
+    }
+
+    /// <summary>Graph throttling the first few calendar reads (a 429 with a Retry-After), as on a wake when every tool
+    /// runs at once.</summary>
+    private sealed class ThrottledGraph(RecordingGraph inner, int throttled) : IGraph
+    {
+        public int Left { get; private set; } = throttled;
+
+        public IEnumerable<System.Text.Json.Nodes.JsonObject> Pages(string url, IReadOnlyList<string> scopes, IReadOnlyDictionary<string, string> headers)
+        {
+            if (Left > 0)
+            {
+                Left--;
+                throw new M365Graph.GraphRequestException(System.Net.HttpStatusCode.TooManyRequests, "GET", url,
+                    "{\"error\": {\"code\": \"TooManyRequests\", \"message\": \"ApplicationThrottled\"}}", TimeSpan.FromSeconds(10));
+            }
+            return inner.Pages(url, scopes, headers);
+        }
+
+        public System.Text.Json.Nodes.JsonObject Send(string method, string url, System.Text.Json.Nodes.JsonObject? body,
+            IReadOnlyList<string> scopes, IReadOnlyDictionary<string, string> headers) => inner.Send(method, url, body, scopes, headers);
+
+        public void Token() => inner.Token();
+    }
+
+    [Fact]
+    public void Graph_throttling_just_after_waking_is_held_and_the_retry_works()
+    {
+        // 1.15.2 (background-tools-lib e359e59): a 429 is throttling, held like the network inside the window.
+        var throttled = new ThrottledGraph(graph, 2);
+        Go((_, _, _) => ([Jordan], []), Wake, throttled);
+        Assert.Equal(0, throttled.Left);
+        Assert.Empty(alerts);
+        Assert.Equal(0, Py.Int(Runner.LoadState(c)["failures"]));
+        Assert.Contains(logged, line => line.StartsWith("settle: held, not notified: sync failed 40 s after waking (throttled: ", StringComparison.Ordinal));
         Assert.Contains(logged, line => line.StartsWith("settle: sync worked on try 3", StringComparison.Ordinal));
     }
 

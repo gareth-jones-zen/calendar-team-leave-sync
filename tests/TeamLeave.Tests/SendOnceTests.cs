@@ -121,6 +121,25 @@ public sealed class SendOnceTests
     }
 
     [Fact]
+    public void an_update_throttled_to_the_end_carries_the_retry_after_so_a_503_counts_as_a_throttle()
+    {
+        // 1.15.2: a 503 is a throttle only with its Retry-After, which the raw reply now passes on.
+        var http = new FakeHandler();
+        for (var i = 0; i < M365Graph.Graph.Retries; i++)
+            http.Answers.Enqueue(() =>
+            {
+                var throttled = FakeHandler.Json(HttpStatusCode.ServiceUnavailable);
+                throttled.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(10));
+                return throttled;
+            });
+        var error = Assert.Throws<GraphRequestException>(() => Graph(http).Send("PATCH", "/me/events/E1", Payload(), Calendar.Scopes, Headers));
+        Assert.Equal(M365Graph.Graph.Retries, http.Seen.Count);
+        Assert.Equal(TimeSpan.FromSeconds(10), error.RetryAfter);
+        Assert.True(error.Throttled);
+        Assert.Equal(WinBackground.TransientKind.Throttled, WinBackground.Transient.Kind(error));
+    }
+
+    [Fact]
     public void a_read_still_retries_a_5xx_and_a_dropped_connection()
     {
         var http = new FakeHandler();

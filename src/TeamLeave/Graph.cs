@@ -89,7 +89,7 @@ public sealed class M365GraphClient(GraphClient client) : IGraph
         var reply = Client.SendRawAsync(verb, url, bytes, "application/json", policy, scopes, headers)
             .GetAwaiter().GetResult();
         if (!reply.IsSuccess)
-            throw new GraphRequestException(reply.Status, method, url, Encoding.UTF8.GetString(reply.Body));
+            throw new GraphRequestException(reply.Status, method, url, Encoding.UTF8.GetString(reply.Body), reply.RetryAfter);
         if (reply.Body.Length == 0)
             return [];
         return JsonNode.Parse(reply.Body) as JsonObject ?? throw new JsonException($"Graph didn't return a JSON object for {url}.");
