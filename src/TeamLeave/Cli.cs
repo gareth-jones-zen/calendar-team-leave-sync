@@ -566,6 +566,12 @@ public static class Cli
             }
             return 0;
         }
+        catch (TaskChangeException error)
+        {
+            // A change Task Scheduler refused (or another copy's task): one line, with "run it again in a minute" where
+            // that may help, and exit 1, as every tool's autostart.
+            return TaskChangeException.Report(error, host.Err, $"autostart {action}");
+        }
         catch (Exception error) when (error is InvalidOperationException or PyValueError or Win32Exception or ArgumentException)
         {
             Print(host.Err, error.Message);

@@ -306,7 +306,8 @@ per settings file. `autostart status` and `calendar-team-leave-sync status` say 
 The task lives in Task Scheduler's `\right-hand\<your username>\` folder (1.15.0; one registered earlier keeps
 working in the root until the next `autostart on` moves it), and `autostart on` or `off` changes only a task that
 runs this copy's exe, so a test copy can't replace or remove the installed one's. With `RIGHT_HAND_TASKS=off` set,
-`autostart` changes nothing (for test machines).
+`autostart` changes nothing (for test machines). A change Task Scheduler refuses, or another copy's task, is one line
+and exit 1 (1.15.1; exit 2 before), with "Run `autostart on` again in a minute." where trying again may help.
 
 ### `[schedule]`
 

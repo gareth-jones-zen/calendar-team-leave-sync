@@ -46,6 +46,48 @@ public sealed class ScheduleTests
         return (code, output.ToString(), error.ToString());
     }
 
+    /// <summary>A task whose every change Task Scheduler refuses.</summary>
+    private sealed class RefusingTask(TaskChangeException refusal) : ITask
+    {
+        public string Name => TeamLeave.Autostart.TaskName;
+        public string Enable(string exe, IReadOnlyList<string> args, string? workingDir) => throw refusal;
+        public string Enable(string exe, IReadOnlyList<string> args, string? workingDir, TaskSchedule schedule) => throw refusal;
+        public bool Disable() => throw refusal;
+        public bool Stop() => throw refusal;
+        public IReadOnlyDictionary<string, string>? Status() => throw refusal;
+    }
+
+    private static (int Code, string Out, string Err) Refused(TaskChangeException refusal, string action)
+    {
+        var output = new StringWriter { NewLine = "\n" };
+        var error = new StringWriter { NewLine = "\n" };
+        var code = TeamLeave.Cli.Run(["--config", Config().Path, "autostart", action], new CliHost
+        {
+            Out = output, Err = error, Tasks = _ => new RefusingTask(refusal), Notify = (_, _) => { },
+        });
+        return (code, output.ToString(), error.ToString());
+    }
+
+    [Fact]
+    public void A_refused_autostart_on_is_one_line_and_exit_1()
+    {
+        var (code, output, error) = Refused(new TaskChangeException("Couldn't create the task: Access is denied", retry: true), "on");
+        Assert.Equal(1, code);
+        Assert.Equal("", output);
+        Assert.Equal("Couldn't create the task: Access is denied. Run `autostart on` again in a minute.\n", error);
+    }
+
+    [Fact]
+    public void Another_copys_task_and_a_refused_off_or_status_are_one_line_too()
+    {
+        var elsewhere = new TaskOwnedElsewhereException(TeamLeave.Autostart.TaskName, "\\", @"C:\other\calendar-team-leave-sync.exe", "It runs another copy's exe.");
+        Assert.Equal((1, "", "It runs another copy's exe.\n"), Refused(elsewhere, "on"));
+        var busy = new TaskChangeException("Couldn't remove the task: busy", retry: true);
+        Assert.Equal((1, "", "Couldn't remove the task: busy. Run `autostart off` again in a minute.\n"), Refused(busy, "off"));
+        var unread = new TaskChangeException("Couldn't read the task: PowerShell failed", retry: true);
+        Assert.Equal((1, "", "Couldn't read the task: PowerShell failed. Run `autostart status` again in a minute.\n"), Refused(unread, "status"));
+    }
+
     [Fact]
     public void Without_schedule_settings_the_defaults_are_unchanged()
     {
