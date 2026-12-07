@@ -101,7 +101,7 @@ public sealed class DigestTests
     [Fact]
     public void The_command_reads_stdin_and_the_state_file()
     {
-        var folder = new TempFolder();
+        using var folder = new TempFolder();
         var config = Config($"state_file = '{folder.File("state.json")}'\n" + Settings);
         config.StateFile = folder.File("state.json");   // where the command line will read it (the fixture moves it)
         Runner.SaveState(config, Seen((Jordan, "2026-12-21", "2026-12-24", "waiting")));

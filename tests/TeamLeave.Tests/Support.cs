@@ -3,23 +3,15 @@ using PyCompat;
 
 namespace TeamLeave.Tests;
 
-/// <summary>A folder in the temp directory, deleted afterwards.</summary>
+/// <summary>A folder of the test's own in the test run's folder (TestTemp), deleted on dispose; one nobody disposes
+/// goes with the run's folder when the run ends.</summary>
 public sealed class TempFolder : IDisposable
 {
-    public string Path { get; } = PyPath.Resolve(Directory.CreateTempSubdirectory("calendar-team-leave-sync-tests-").FullName);
+    public string Path { get; } = PyPath.Resolve(TestTemp.NewFolder("tl"));
 
     public string File(params string[] parts) => System.IO.Path.Combine([Path, .. parts]);
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(Path, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(Path);
 }
 
 /// <summary>The Python tests' fixtures: "today" is Thu 12 Nov 2026; Alex manages Jordan Lee and Robin Hall.</summary>
@@ -41,16 +33,13 @@ public static class Fixtures
 
         """;
 
-    private static readonly List<TempFolder> Folders = [];
-
     public static DateOnly D(string text) => DateOnly.ParseExact(text, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
 
-    /// <summary>config(): the settings written to a temp folder and loaded, with the state and log beside them.</summary>
+    /// <summary>config(): the settings written to a temp folder and loaded, with the state and log beside them. The
+    /// folder outlives the test and belongs to the run: TestTemp removes it with the run's folder at the end.</summary>
     public static Config Config(string text = Settings)
     {
         var folder = new TempFolder();
-        lock (Folders)
-            Folders.Add(folder);
         var path = folder.File("config.toml");
         File.WriteAllText(path, text);
         var c = TeamLeave.Config.Load(path);

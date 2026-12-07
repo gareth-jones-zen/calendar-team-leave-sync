@@ -5,20 +5,9 @@ namespace TeamLeave.Tests;
 /// its title, so any difference would rewrite every entry.</summary>
 public sealed class TitleTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "calendar-team-leave-sync-titles-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("titles");
 
-    public TitleTests() => Directory.CreateDirectory(dir);
-
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(dir, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private Config Load(string titles)
     {

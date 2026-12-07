@@ -5,7 +5,7 @@ namespace TeamLeave.Tests;
 /// <summary>base = "...": settings shared with other tools, from a base file beside the settings.</summary>
 public sealed class BaseSettingsTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "calendar-team-leave-sync-base-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("base");
 
     private const string Base = """
         login_hint = "base@example.com"
@@ -32,22 +32,9 @@ public sealed class BaseSettingsTests : IDisposable
         edge_profile = "%EDGE_PEOPLE_FIRST%"
         """;
 
-    public BaseSettingsTests()
-    {
-        Directory.CreateDirectory(dir);
-        File.WriteAllText(Path.Combine(dir, "base-config.toml"), Base);
-    }
+    public BaseSettingsTests() => File.WriteAllText(Path.Combine(dir, "base-config.toml"), Base);
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(dir, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private string? Env(string name) => name switch
     {
