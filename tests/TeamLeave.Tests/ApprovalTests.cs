@@ -827,11 +827,17 @@ public sealed class PeopleFirstDoorTests
 }
 
 /// <summary>The approvals and approve commands, and approvals in sync and status output.</summary>
-public sealed class ApprovalCliTests
+public sealed partial class ApprovalCliTests
 {
     private const string Rules = "[approvals]\nact = true\ntypes = [\"Holiday\", \"My Birthday\"]\n";
 
-    private static (int Code, string Out, string Err, RecordingGraph Graph) Cli(Config c, FakePeopleFirst pf, params string[] argv)
+    private static (int Code, string Out, string Err, RecordingGraph Graph) Cli(Config c, FakePeopleFirst pf, params string[] argv) =>
+        Cli(c, pf, FakeSyncTask.For(c, "Ready"), argv);
+
+    /// <summary>The command line with People First, Graph and the sync task faked; tasks on (the test assembly turns
+    /// them off everywhere else), and no real waiting.</summary>
+    internal static (int Code, string Out, string Err, RecordingGraph Graph) Cli(Config c, FakePeopleFirst pf, FakeSyncTask task, string[] argv,
+        bool tasksOff = false, List<TimeSpan>? waits = null)
     {
         var graph = new RecordingGraph();
         var output = new StringWriter();
@@ -845,6 +851,9 @@ public sealed class ApprovalCliTests
             OpenPeopleFirst = (_, _) => pf,
             Notify = (_, _) => { },
             Now = () => new DateTime(2026, 11, 12, 10, 0, 0),
+            Tasks = name => name == TeamLeave.Autostart.TaskName ? task : throw new InvalidOperationException($"no task {name} in tests"),
+            Env = name => name == WinBackground.TaskFolder.GuardVariable ? (tasksOff ? "off" : null) : TeamLeave.Config.Environment(name),
+            Wait = wait => (waits ?? []).Add(wait),
         });
         return (code, output.ToString(), error.ToString(), graph);
     }
@@ -916,7 +925,7 @@ public sealed class ApprovalCliTests
         var pf = Team();
         var (code, output, _, graph) = Cli(c, pf, "approve", "B1", "--yes");   // the rules would ask: nobody else in
         Assert.Equal(0, code);
-        Assert.Contains("Approved: Robin Hall annual leave 08/12. The next sync puts it in your calendar.", output);
+        Assert.Contains("Approved: Robin Hall annual leave 08/12. Syncing now: it'll be in your calendar in a minute or so.", output);
         Assert.Equal("B1", Py.Str(Assert.Single(pf.Posts).Body["absences"]!["id"]));
         Assert.Equal("Approved", Py.Str(pf.Find("B1")["state"]));
         Assert.Empty(graph.Calls);
@@ -1057,7 +1066,7 @@ public sealed class ApprovalCliTests
         var pf = Team();
         var (code, output, _, _) = Cli(c, pf, "approve", "--yes", "A1");
         Assert.Equal(0, code);
-        Assert.Equal("Approved: Jordan Lee annual leave 01/12 to 02/12. The next sync puts it in your calendar.", output.Split("\r\n")[^2]);
+        Assert.Equal("Approved: Jordan Lee annual leave 01/12 to 02/12. Syncing now: it'll be in your calendar in a minute or so.", output.Split("\r\n")[^2]);
         Assert.DoesNotContain("Would approve", output);
         var (path, body) = Assert.Single(pf.Posts);
         Assert.Equal(FakePeopleFirst.CreateHref + "&annotate=t", path);

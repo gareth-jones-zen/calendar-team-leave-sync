@@ -141,7 +141,16 @@ public sealed class SettleTests
         }, Wake));
         Assert.Equal(1, tries);
     }
+}
 
+/// <summary>Settling.Window is one value for the process, set by every settings load, so a test that reads it runs
+/// alone: in parallel, another test's load could set it back between the load and the check (seen 8 Dec 2026).</summary>
+[CollectionDefinition(nameof(SettlingWindow), DisableParallelization = true)]
+public sealed class SettlingWindow;
+
+[Collection(nameof(SettlingWindow))]
+public sealed class SettleMinutesTests
+{
     [Fact]
     public void Settle_minutes_is_a_known_top_level_setting()
     {

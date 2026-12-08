@@ -167,7 +167,8 @@ approved**. It gets its calendar entry in the same run.
 nothing.
 
 **`calendar-team-leave-sync approve ID --yes` approves one yourself**, whatever the rules say (any type), through the
-write door, and reads it back. The next sync puts it in your calendar. **Without `--yes` it only shows what it would
+write door, and reads it back. **Once People First shows it approved, it starts the sync task** (1.16.0), so it's in
+your calendar in a minute or so rather than at the next scheduled sync. **Without `--yes` it only shows what it would
 do**, and writes nothing, whatever `--writes` says: no approval, no state, no log line. Either way it refuses an
 absence that isn't waiting for approval in your team, with the same message.
 
@@ -190,7 +191,28 @@ Nothing approved. Run again with --yes to approve it.
 - **An approval sent earlier and never confirmed** (its answer was lost) is flagged: People First still shows the
   request waiting, so check it there first. `--yes` is then your call; nothing sends it again on its own.
 - `--yes` goes through `--writes` as every write does: `--writes journal` records the approval and sends nothing,
-  `--writes refuse` refuses it. The unattended approvals in `sync` (`act = true`) don't need `--yes`.
+  `--writes refuse` refuses it. The unattended approvals in `sync` (`act = true`) don't need `--yes`: they're put in
+  the calendar by the same run.
+
+**After `--yes`, the sync (1.16.0).** It starts the **task** `autostart on` registered, never a sync of its own, so the
+run has everything a scheduled one has: the run lock, the 20-minute limit, one at a time, and the watchdog seeing a
+normal run. It does so only once People First shows the request approved (not for one sent but unconfirmed, refused,
+journalled or previewed), and after letting go of the run lock it held while approving, so the sync reads People
+First after the approval. The last line says which:
+
+| When | The line ends |
+|---|---|
+| The task started | `Syncing now: it'll be in your calendar in a minute or so.` |
+| A sync was already running | It waits for it to finish (looking every 3 s, up to a minute), then starts the task: `A sync was already running, so another has started now it's finished: ...`. Task Scheduler drops a start while the task runs, and that sync may have read People First before the approval, so it isn't relied on; if it started after, the second run finds nothing to do |
+| Still running after a minute | `A sync is running now and may have read People First before the approval: that sync or the next puts it in your calendar.` |
+| No task (`autostart` off) | `It goes into your calendar at the next sync (there's no scheduled sync to start: ...)` |
+| `RIGHT_HAND_TASKS=off` | `... (tasks are off here: RIGHT_HAND_TASKS=off).` The task isn't even looked at |
+| Outside `[schedule]`'s hours or days | `... (the scheduled sync doesn't run at this time).` Its run would do nothing |
+| The task syncs other settings | `... (the scheduled sync is for other settings).` A copy run on test settings never starts the installed task |
+| Turned off in Task Scheduler, or the start refused | `... (the scheduled sync is turned off in Task Scheduler)` or `(... couldn't be started: <why>)` |
+
+Whichever it is, the approval stands and the exit is 0; the log gets one line (`approve: sync task started`, or
+`approve: sync not started (<why>)`).
 
 **Before turning `act` on, clear it with HR**: People First records the approval as yours.
 

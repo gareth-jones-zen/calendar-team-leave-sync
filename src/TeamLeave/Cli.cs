@@ -37,6 +37,9 @@ public sealed class CliHost
     public string ProgramDir { get; init; } = AppContext.BaseDirectory;
     public Func<DateTime>? Now { get; init; }
 
+    /// <summary>A pause: approve --yes waiting for a sync that's already running to finish (tests don't wait).</summary>
+    public Action<TimeSpan> Wait { get; init; } = Thread.Sleep;
+
     /// <summary>GOV.UK's bank holiday list as text, for leave-left (a failure throws; the rules stand in).</summary>
     public Func<string> BankHolidayFeed { get; init; } = BankHolidays.Fetch;
 }
@@ -350,7 +353,8 @@ public static class Cli
     /// <summary>approve ID: approve one waiting request yourself (your decision, whatever the rules say). Without --yes,
     /// a preview: what would be approved and what the [approvals] rules make of it, and nothing written, whatever
     /// --writes says. With --yes, through the write door, then read back. Either way it refuses an id that isn't waiting
-    /// for approval in your team.</summary>
+    /// for approval in your team. <b>Once People First shows it approved</b> (1.16.0), the sync task is started, so it's
+    /// in the calendar in a minute rather than at the next scheduled sync (<see cref="SyncSoon"/>).</summary>
     private static int ApproveCommand(Config config, Args args, CliHost host)
     {
         var id = args.Action!;
@@ -363,6 +367,99 @@ public static class Cli
             return ApprovePreview(config, id, host);
         var clock = host.Now ?? (() => DateTime.Now);
         var log = Logger.Create(config.LogFile, host.LogEcho ?? host.Out, stampEcho: false, clock: host.Now);
+        if (ApproveHeld(config, id, args, host, log, clock) is not { } done)
+            return 2;
+        var (request, result) = done;
+        // The run lock has gone with ApproveHeld, so a sync started now (or one waiting on the lock) reads People First
+        // after the approval.
+        var line = result.Outcome switch
+        {
+            ApprovalOutcome.Approved => $"Approved: {Text(config, request)}. {SyncSoon(config, host, log, clock)}",
+            ApprovalOutcome.Journaled => $"Not sent (journal mode): {Text(config, request)}.",
+            ApprovalOutcome.Unknown => $"Not confirmed: {Text(config, request)}. {Capital(result.Message)}. Check People First before trying again.",
+            _ => $"Not approved: {Text(config, request)}. {Capital(result.Message)}.",
+        };
+        Print(result.Outcome is ApprovalOutcome.Approved or ApprovalOutcome.Journaled ? host.Out : host.Err, line);
+        return result.Outcome is ApprovalOutcome.Approved or ApprovalOutcome.Journaled ? 0 : 2;
+    }
+
+    /// <summary>How often, and how many times, approve --yes looks again at a sync that was already running before
+    /// starting another (20 x 3 s: a sync takes 10-30 s; Right Hand gives approve three minutes in all).</summary>
+    internal static readonly TimeSpan RunningPoll = TimeSpan.FromSeconds(3);
+    internal const int RunningPolls = 20;
+
+    /// <summary>After an approval by hand that People First shows approved: start the scheduled sync task now, so the
+    /// leave is in the calendar in a minute or so rather than at the next scheduled run. Starting the <b>task</b>, not a
+    /// process, keeps everything a scheduled sync has: its run lock, its time limit, one run at a time, and the watchdog
+    /// seeing a normal run. Returns the sentence that ends the "Approved" line; it never fails the approval, and anything
+    /// that stops it says the next sync does it, which is what happened before 1.16.0.
+    /// <para><b>A sync already running</b> is never relied on: Task Scheduler drops a start while the task runs
+    /// (IgnoreNew), and a sync that read People First before this approval took the run lock wouldn't see it. So this
+    /// waits for it to finish (up to a minute, looking every 3 s) and then starts the task; one that started after the
+    /// approval just makes the second run find nothing to do. Still running after a minute: said, and left to it or the
+    /// next one.</para>
+    /// <para>Nothing is started with tasks off here (RIGHT_HAND_TASKS=off), outside [schedule]'s hours (the task's run
+    /// would do nothing), with no task, a task turned off in Task Scheduler, or a task that syncs other settings (a test
+    /// copy's own settings never start the installed task).</para></summary>
+    internal static string SyncSoon(Config config, CliHost host, Action<string> log, Func<DateTime> clock)
+    {
+        string Later(string why, string logged)
+        {
+            log($"approve: sync not started ({logged}); the next sync puts it in the calendar");
+            return $"It goes into your calendar at the next sync ({why}).";
+        }
+
+        if (TaskFolder.ChangesOff(host.Env))
+            return Later($"tasks are off here: {TaskFolder.GuardVariable}=off", "tasks off");
+        if (!Runner.InHours(config, clock()))
+            return Later("the scheduled sync doesn't run at this time", "outside [schedule]");
+        try
+        {
+            var task = host.Tasks(Autostart.TaskName);
+            var info = task.Status();
+            const string NoTask = "there's no scheduled sync to start: `autostart on` sets one up";
+            if (info is null)
+                return Later(NoTask, "no task");
+            if (!info.GetValueOrDefault("command", "").Contains(PyPath.Resolve(config.Path), StringComparison.OrdinalIgnoreCase))
+                return Later("the scheduled sync is for other settings", "the task is for other settings");
+            var state = info.GetValueOrDefault("state", "");
+            var waited = false;
+            for (var polls = 0; state == "Running"; polls++)
+            {
+                if (polls == RunningPolls)
+                {
+                    log("approve: a sync was still running after a minute, so another wasn't started");
+                    return "A sync is running now and may have read People First before the approval: "
+                           + "that sync or the next puts it in your calendar.";
+                }
+                waited = true;
+                host.Wait(RunningPoll);
+                info = task.Status();
+                if (info is null)
+                    return Later(NoTask, "no task");
+                state = info.GetValueOrDefault("state", "");
+            }
+            if (state == "Disabled")
+                return Later("the scheduled sync is turned off in Task Scheduler", "task disabled");
+            if (!task.Start())
+                return Later(NoTask, "no task");
+            log("approve: sync task started" + (waited ? ", once the sync that was running had finished" : ""));
+            return waited
+                ? "A sync was already running, so another has started now it's finished: it'll be in your calendar in a minute or so."
+                : "Syncing now: it'll be in your calendar in a minute or so.";
+        }
+        catch (Exception error)   // the approval stands whatever Task Scheduler says
+        {
+            var reason = error is TaskChangeException ? error.Message : $"{error.GetType().Name}: {error.Message}";
+            return Later($"the scheduled sync couldn't be started: {reason.TrimEnd('.')}", $"couldn't start the task: {reason.TrimEnd('.')}");
+        }
+    }
+
+    /// <summary>approve ID --yes under the run lock: find it, check it's waiting, approve it and record the outcome.
+    /// Null (with the reason printed) when it isn't waiting in your team or People First couldn't be used.</summary>
+    private static (LeaveRequest Request, ApprovalResult Result)? ApproveHeld(Config config, string id, Args args, CliHost host,
+        Action<string> log, Func<DateTime> clock)
+    {
         using var held = new NamedLock(Runner.RunLockName(config));
         if (!held.Acquire(Runner.LockWaitSeconds))
             throw new TimeoutException($"Another calendar-team-leave-sync run for {config.Path} didn't finish within {Runner.LockWaitSeconds / 60:0} minutes.");
@@ -380,20 +477,20 @@ public static class Cli
             if (found is null)
             {
                 Print(host.Err, $"No absence {id} in your team's leave from today on.");
-                return 2;
+                return null;
             }
             request = found.Value.Request;
             if (found.Value.State != Approvals.PendingState)
             {
                 Print(host.Err, $"{Text(config, request)} isn't waiting for approval (People First says {Py.ReprString(found.Value.State)}).");
-                return 2;
+                return null;
             }
             result = Approvals.Approve(config, request, fenced, door.PeopleFirst(api), door.Mode, today, log);
         }
         catch (Exception error) when (error is PeopleFirstClient.PeopleFirstException or LeaveError or WriteRefusedException)
         {
             Print(host.Err, error.Message);
-            return 2;
+            return null;
         }
         finally
         {
@@ -413,15 +510,7 @@ public static class Cli
             state["approvals"] = records;
             Runner.SaveState(config, state);
         }
-        var line = result.Outcome switch
-        {
-            ApprovalOutcome.Approved => $"Approved: {Text(config, request)}. The next sync puts it in your calendar.",
-            ApprovalOutcome.Journaled => $"Not sent (journal mode): {Text(config, request)}.",
-            ApprovalOutcome.Unknown => $"Not confirmed: {Text(config, request)}. {Capital(result.Message)}. Check People First before trying again.",
-            _ => $"Not approved: {Text(config, request)}. {Capital(result.Message)}.",
-        };
-        Print(result.Outcome is ApprovalOutcome.Approved or ApprovalOutcome.Journaled ? host.Out : host.Err, line);
-        return result.Outcome is ApprovalOutcome.Approved or ApprovalOutcome.Journaled ? 0 : 2;
+        return (request, result);
     }
 
     /// <summary>approve ID without --yes: the same checks as approving (in your team, waiting for approval), then who,
