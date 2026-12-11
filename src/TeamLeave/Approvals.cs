@@ -260,7 +260,7 @@ public static partial class Approvals
     /// nothing either.</summary>
     public static ApprovalRun Process(Config config, LeaveRead read, IPeopleFirstApi reads, IPeopleFirstWriter writer, WriteMode mode,
         bool dryRun, JsonObject state, DateOnly today, DateTime now, Action<string> log, Action<JsonObject>? save = null,
-        Action<string, IEnumerable<string>>? alert = null)
+        Action<string, IEnumerable<string>>? alert = null, Func<string?>? paused = null)
     {
         var settings = config.Approvals ?? throw new InvalidOperationException("No [approvals] in the settings.");
         var recording = !dryRun && mode == WriteMode.Live;
@@ -329,6 +329,14 @@ public static partial class Approvals
             {
                 would.Add(Item(config, decision, outcome != WouldApprove, []));
                 Record(records, request, WouldApprove, now);
+                continue;
+            }
+            // The pause gate (Pausing), live runs only: an approval held is the owner's to decide, recorded as asked, so
+            // the rules never approve it, even after the pause (raised, never replayed).
+            if (recording && paused?.Invoke() is { } why)
+            {
+                asked.Add(Item(config, decision, true, [why]));
+                Record(records, request, Asked, now);
                 continue;
             }
             if (attempts >= settings.MaxPerRun)

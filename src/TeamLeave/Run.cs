@@ -114,8 +114,10 @@ public static class Runner
     /// in the run can't lose one.</para></summary>
     public static JsonObject SyncOnce(Config config, IGraph graph, WriteDoor door, LeaveReader read, DateOnly today, Action<string> log,
         bool dryRun = false, bool adopt = false, long? maxDeletes = null, PeopleFirstOpener? open = null, JsonObject? state = null,
-        DateTime? now = null, Action<string, IEnumerable<string>>? alert = null)
+        DateTime? now = null, Action<string, IEnumerable<string>>? alert = null, Pausing? pausing = null)
     {
+        // The pause gate is asked only before a live write: journal and refuse send nothing.
+        var gate = !dryRun && door.Mode == WriteMode.Live ? pausing : null;
         List<Person> people;
         List<Absence> absences;
         JsonObject? approvals = null;
@@ -131,7 +133,7 @@ public static class Runner
                 var fenced = new ReadOnlyPeopleFirst(api);
                 var found = Leave.ReadAll(config, fenced, today, log);
                 var done = Approvals.Process(config, found, fenced, door.PeopleFirst(api), door.Mode, dryRun, state ?? [], today,
-                    now ?? DateTime.Now, log, dryRun ? null : s => SaveState(config, s), alert);
+                    now ?? DateTime.Now, log, dryRun ? null : s => SaveState(config, s), alert, gate is null ? null : gate.HoldsApproval);
                 people = found.People;
                 absences = [.. found.Absences.Where(a => !done.Approved.Any(n => n.Id == a.Id)), .. done.Approved];
                 approvals = done.Report;
@@ -150,7 +152,7 @@ public static class Runner
         log($"plan: {plan.Create.Count} to create, {plan.Update.Count} to update, {plan.Adopt.Count} to adopt, "
             + $"{plan.Delete.Count} to delete, {plan.Unchanged} unchanged, {plan.ByHand.Count} already in by hand");
         if (!dryRun)
-            Sync.Apply(plan, calendar, log, door.Mode == WriteMode.Live ? Activity.Calendar(config, log) : null);
+            Sync.Apply(plan, calendar, log, door.Mode == WriteMode.Live ? Activity.Calendar(config, log) : null, gate is null ? null : gate.HoldsEntry);
         var report = Sync.Report(config, plan, dryRun);
         if (approvals is not null)
             report["approvals"] = approvals;
@@ -196,10 +198,11 @@ public static class Runner
     public static JsonObject? Run(Config config, IGraph graph, WriteDoor door, LeaveReader read, Action<string> log,
         bool dryRun = false, bool adopt = false, bool hook = false, bool scheduled = false, long? maxDeletes = null,
         Func<DateTime>? now = null, DateOnly? today = null, Action<string, IEnumerable<string>>? alert = null, HookRunner? runner = null,
-        PeopleFirstOpener? open = null, SettleOptions? settle = null)
+        PeopleFirstOpener? open = null, SettleOptions? settle = null, Pausing? pausing = null)
     {
         now ??= () => DateTime.Now;
         alert ??= Toast.Notify;
+        pausing ??= Pausing.Open(config, log, now);
         if (scheduled && !InHours(config, now()))
             return null;
         if (scheduled && config.ScheduleFromOldKeys)   // the task's runs, so a hand run's output (and Python parity) is unchanged
@@ -213,7 +216,7 @@ public static class Runner
             try
             {
                 JsonObject Once() => SyncOnce(config, graph, door, read, today ?? DateOnly.FromDateTime(now()), log, dryRun, adopt,
-                    maxDeletes, open, state, now(), alert);
+                    maxDeletes, open, state, now(), alert, pausing);
                 report = scheduled
                     ? Settle.Run(Once, log, settle ?? new SettleOptions { What = "sync", Settling = SettleSource })
                     : Once();

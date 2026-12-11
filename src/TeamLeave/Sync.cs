@@ -27,6 +27,10 @@ public sealed class Plan
     public int Unchanged { get; set; }
 
     public int Writes => Create.Count + Update.Count + Adopt.Count + Delete.Count;
+
+    /// <summary>Writes held by a pause (Pausing), by kind ("add", "change", "adopt", "remove"): taken out of the lists
+    /// above by Apply, so the report says only what was written.</summary>
+    public Dictionary<string, int> Held { get; } = new(StringComparer.Ordinal);
 }
 
 /// <summary>One reconcile: People First's leave against the entries calendar-team-leave-sync owns in your calendar.
@@ -156,11 +160,22 @@ public static class Sync
 
     /// <summary>apply(): creates, then updates and adoptions, then deletes, each through the write door's writer, and
     /// each logged by id. Each write made is reported to <paramref name="done"/> (the journal, for a live door only).</summary>
-    public static void Apply(Plan plan, ICalendarWriter writer, Action<string> log, Done? done = null)
+    public static void Apply(Plan plan, ICalendarWriter writer, Action<string> log, Done? done = null, Func<bool>? held = null)
     {
         static string Text(JsonObject payload, DateOnly start, DateOnly end) => $"{payload["subject"]} {Fmt(start, end)}";
-        foreach (var (absence, payload) in plan.Create)
+        // The pause gate (Pausing), asked before each write: one held is taken out of the plan (after the loops), so the
+        // report, the review items and the hook see only what was written; the next sync after the pause works it out again.
+        var heldCreates = new List<(Absence, JsonObject)>();
+        var heldUpdates = new List<(Absence, JsonObject, Entry)>();
+        var heldDeletes = new List<Entry>();
+        foreach (var create in plan.Create)
         {
+            var (absence, payload) = create;
+            if (held?.Invoke() == true)
+            {
+                heldCreates.Add(create);
+                continue;
+            }
             string id;
             try
             {
@@ -175,8 +190,14 @@ public static class Sync
             done?.Invoke("add", ActivityJournal.By.Auto, Text(payload, absence.Start, absence.End), "approved leave in People First", id, false);
         }
         foreach (var (verb, items) in new[] { ("updated", plan.Update), ("adopted", plan.Adopt) })
-            foreach (var (absence, payload, current) in items)
+            foreach (var update in items)
             {
+                var (absence, payload, current) = update;
+                if (held?.Invoke() == true)
+                {
+                    heldUpdates.Add(update);
+                    continue;
+                }
                 writer.Update(current.Id, Calendar.Stamped(payload, absence.Id));
                 log($"{verb} entry for absence {absence.Id}");
                 if (verb == "updated")
@@ -188,11 +209,29 @@ public static class Sync
             }
         foreach (var item in plan.Delete)
         {
+            if (held?.Invoke() == true)
+            {
+                heldDeletes.Add(item);
+                continue;
+            }
             writer.Delete(item.Id);
             log($"deleted entry for absence {item.Absence}");
             done?.Invoke("remove", ActivityJournal.By.Auto, $"{item.Subject} {Fmt(item.Start, item.End)}",
                 plan.Seconds.Contains(item) ? "a second entry for one absence" : "no longer approved leave in People First", item.Id, false);
         }
+        void Count(string kind, int n)
+        {
+            if (n > 0)
+                plan.Held[kind] = n;
+        }
+        Count("add", heldCreates.Count);
+        Count("change", heldUpdates.Count(h => plan.Update.Contains(h)));
+        Count("adopt", heldUpdates.Count(h => plan.Adopt.Contains(h)));
+        Count("remove", heldDeletes.Count);
+        plan.Create.RemoveAll(heldCreates.Contains);
+        plan.Update.RemoveAll(heldUpdates.Contains);
+        plan.Adopt.RemoveAll(heldUpdates.Contains);
+        plan.Delete.RemoveAll(heldDeletes.Contains);
     }
 
     /// <summary>report(): what changed, for the console and the after-run hook: names and dates, never the type. The
@@ -245,6 +284,8 @@ public static class Sync
             ["unmatched_hand"] = Array(plan.UnmatchedHand.Select(Gone)),
             ["unchanged"] = plan.Unchanged,
         };
+        if (plan.Held.Count > 0)   // only when a pause held something, so the report is otherwise as it was
+            output["held"] = new JsonObject(plan.Held.Select(h => KeyValuePair.Create(h.Key, (JsonNode?)h.Value)));
         output["summary"] = Summary(output);
         return output;
     }
@@ -257,6 +298,8 @@ public static class Sync
             text += $", {Count("adopted")} adopted";
         if (Count("by_hand") > 0)
             text += $", {Count("by_hand")} already in by hand";
+        if (report["held"] is JsonObject held && held.Count > 0)
+            text += $"; paused: would {string.Join(", ", held.Select(h => $"{h.Key} {Py.Str(h.Value)}"))}, nothing written";
         return text;
     }
 }

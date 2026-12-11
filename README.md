@@ -18,6 +18,7 @@ calendar-team-leave-sync approve ID --yes      approve it
 calendar-team-leave-sync leave-left            each report's annual leave this year: taken, booked, waiting, left to book
 calendar-team-leave-sync digest                People First's notifications email (JSON on stdin): 0 if it's only leave requests
                                  calendar-team-leave-sync has seen (and likes), 75 if one isn't seen yet, 1 for anything else
+calendar-team-leave-sync capabilities          what it honours, one per line (pause)
 ```
 
 ## Install
@@ -491,6 +492,7 @@ login_hint = "you@example.com"
 tenant = "organizations"          # or your tenant id
 msal_cache = "..."                # share another tool's Microsoft sign-in
 journal_file = "..."              # the shared activity journal (1.14.0; usually from the base file)
+pause_file = "..."                # right-hand's pause file, read before every live write (usually from the base file); none: never paused
 settle_minutes = 5                # quiet retries for this long after a wake or logon (1.15.0; 0 to 60, 0 off; usually from the base file)
 after_run = ["powershell", "-File", "hook.ps1"]
 days_ahead = 365                  # how far ahead to copy leave; if unset, long_range_months_ahead (calendar months,
@@ -550,6 +552,37 @@ It reads People First with a token taken from the web app, in a hidden Edge wind
 your own use; **clear it with your HR system's owners and information security before others use it.**
 A central alternative is People First's webhooks, set up by its administrator, feeding a small service
 that writes to managers' calendars.
+
+## Pause
+
+**Before every live write it asks the pause gate** (background-tools-lib's
+[WriteDoor](https://github.com/gareth-jones-zen/background-tools-lib#writedoor-v01-11-dec-2026)), so `right-hand pause`
+stops it without touching the scheduled task. It reads `pause_file` (top level, usually from the base file: by
+convention `pause_file = "%EA_LOCAL%/pause.json"`) afresh before each calendar entry and each approval. Without
+`pause_file` it's never paused. Journal and refuse (`--writes`), and dry runs, send nothing, so they're never asked.
+
+| Write | Who | Soft pause (`all` or `calendar-team-leave-sync`) | Hard pause, or a pause file that won't read |
+|---|---|---|---|
+| A calendar entry added, changed, adopted or removed by `sync` (the task, or the same rules by hand) | `auto` | Held: not written | Held |
+| An approval by the rules in `sync` (`act = true`) | `auto` | Held: the request is left with you | Held: the same |
+| `approve ID --yes` | `hand` | Goes, with one line saying so | Refused, exit 2, nothing sent |
+
+- **Calendar entries are re-derived.** Each held entry is logged (`leave entry: held, nothing sent (paused (all) since
+  ...; by auto)`) and taken out of the run's report, so the console, the after-run hook and `[review]` see only what
+  was written; the summary ends `paused: would add 2, remove 1, nothing written`. The first sync after the pause writes
+  what's true then. No review item for them: nothing is lost.
+- **An approval held is raised, never replayed.** The request becomes a "needs you" item (`approval-needed`, and the
+  usual notification) with the reason "it came in while approvals by rule were paused (...), so it's yours to decide,
+  even after the pause", and is recorded as with you, so the rules never approve it, then or later. The door also
+  keeps one `pause/held` item in `[review]`'s queue counting them ("calendar-team-leave-sync: 2 leave approvals held
+  while paused"). A request first read after the pause has ended is judged by the rules as usual: what "arrived
+  while paused" means here is "read by a sync while paused", as People First's listing gives no time it was made.
+- **`approve ID` without `--yes`** says what the pause means for `--yes`. After an approval by hand while syncs are
+  paused, the sync task isn't started: "It goes into your calendar at the next sync (calendar writes are paused: the
+  first sync after the pause puts it in)".
+- **No outbound guard**: an approval carries no text (People First takes no reason), and the calendar entries are
+  your own.
+- **`calendar-team-leave-sync capabilities`** prints `pause`, one capability a line, for right-hand's `pause status`.
 
 ## Writes, and dry runs
 

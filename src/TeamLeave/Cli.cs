@@ -59,7 +59,7 @@ public static class Cli
     public const string Prog = "calendar-team-leave-sync";
 
     private const string Usage = "usage: calendar-team-leave-sync [-h] [--version] [--config CONFIG]\n"
-        + "                  {config,sign-in,sync,approvals,approve,leave-left,digest,status,autostart} ...";
+        + "                  {config,sign-in,sync,approvals,approve,leave-left,digest,status,autostart,capabilities} ...";
 
     private const string Help = """
         calendar-team-leave-sync: your reports' approved leave, copied from People First into your Outlook calendar.
@@ -83,9 +83,13 @@ public static class Cli
                                            seen yet, 1 for anything else (a mail-triage handler)
         calendar-team-leave-sync status                  the last run, and the scheduled task
         calendar-team-leave-sync autostart on            sync every every_minutes and at logon, and now (off, status)
+        calendar-team-leave-sync capabilities            what it honours, one per line (pause)
+
+        While right-hand pause is in force (pause_file), a sync writes no calendar entry and approves nothing by rule
+        (each such request is left with you); approve ID --yes goes through a soft pause and is refused by a hard one.
 
         positional arguments:
-          {config,sign-in,sync,approvals,approve,leave-left,digest,status,autostart}
+          {config,sign-in,sync,approvals,approve,leave-left,digest,status,autostart,capabilities}
             config              create the settings file if missing, and say where it
                                 is
             sign-in             sign in to Microsoft and People First (opens windows)
@@ -99,6 +103,7 @@ public static class Cli
                                 calendar-team-leave-sync has seen (stdin: the email as JSON)
             status              the last run, and the scheduled task
             autostart           sync every every_minutes and at logon (Task Scheduler)
+            capabilities        what this version honours (pause)
 
         options:
           -h, --help            show this help message and exit
@@ -124,7 +129,7 @@ public static class Cli
                                 and notify problems
         """;
 
-    private static readonly string[] Commands = ["config", "sign-in", "sync", "approvals", "approve", "leave-left", "digest", "status", "autostart"];
+    private static readonly string[] Commands = ["config", "sign-in", "sync", "approvals", "approve", "leave-left", "digest", "status", "autostart", "capabilities"];
 
     public static string Version =>
         typeof(Cli).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown";
@@ -154,6 +159,12 @@ public static class Cli
             return 2;
         }
 
+        if (args.Command == "capabilities")
+        {
+            foreach (var capability in Pausing.Capabilities)
+                Print(host.Out, capability);
+            return 0;
+        }
         if (args.Command == "config")
         {
             Print(host.Out, !string.IsNullOrEmpty(args.Config) ? args.Config : TeamLeave.Config.CreateDefault(host.Env));
@@ -413,6 +424,8 @@ public static class Cli
             return Later($"tasks are off here: {TaskFolder.GuardVariable}=off", "tasks off");
         if (!Runner.InHours(config, clock()))
             return Later("the scheduled sync doesn't run at this time", "outside [schedule]");
+        if (Pausing.Open(config, log, clock).SyncHeld())
+            return Later("calendar writes are paused: the first sync after the pause puts it in", "paused");
         try
         {
             var task = host.Tasks(Autostart.TaskName);
@@ -484,6 +497,17 @@ public static class Cli
             {
                 Print(host.Err, $"{Text(config, request)} isn't waiting for approval (People First says {Py.ReprString(found.Value.State)}).");
                 return null;
+            }
+            if (door.Mode == WriteMode.Live)
+            {
+                // By hand: a soft pause lets it go (said); a hard one, or a pause file that won't read, refuses it.
+                var pass = Pausing.Open(config, log, clock).ApproveByHand();
+                if (!pass.Go)
+                {
+                    pass.Say(host.Err);
+                    return null;
+                }
+                pass.Say(host.Out);
             }
             result = Approvals.Approve(config, request, fenced, door.PeopleFirst(api), door.Mode, today, log);
         }
@@ -583,6 +607,9 @@ public static class Cli
             lines.Add($"  Earlier:  an approval was sent {Approvals.When(record)} and never confirmed, and People First still shows it "
                       + "waiting: check it there before approving it again");
         lines.Add($"  People First records the approval as yours, and {request.Person.Name} sees it.");
+        var gate = Pause.Read(config.PauseFile).For(Prog, new DateTimeOffset(now));
+        if (gate.Describe(new DateTimeOffset(now)) is { } paused)
+            lines.Add($"  Paused:   {paused}: --yes {(gate.Holds(Actor.Hand) ? "is refused while it lasts" : "still approves it, as you run it by hand")}");
         lines.Add("Nothing approved. Run again with --yes to approve it.");
         Print(host.Out, string.Join("\n", lines));
         return 0;
