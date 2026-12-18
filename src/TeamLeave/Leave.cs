@@ -75,6 +75,15 @@ public interface IPeopleFirstApi
 
     /// <summary>A POST under /api/v1, never resent (see PeopleFirstClient's Api.PostAsync for what each failure means).</summary>
     JsonNode? Post(string path, JsonObject body) => throw new NotSupportedException("This People First can't write.");
+
+    /// <summary>A GET under /api/v1 with the record's ETag (null if none): People First checks a write to the record
+    /// against it (<c>If-Match</c>), as approving a claim does (1.18.0, for the delegation setting).</summary>
+    (JsonNode? Body, string? ETag) GetWithEtag(string path) => throw new NotSupportedException("This People First reads only team and events.");
+
+    /// <summary>A PUT of a record back to its own link, with <c>If-Match</c>, never resent (People First's web app saves
+    /// the delegation setting this way). Only a People First opened to write it can (<see cref="DelegationHttp"/>).</summary>
+    JsonNode? Put(string path, JsonObject body, IReadOnlyDictionary<string, string> headers) =>
+        throw new NotSupportedException("This People First can't write.");
 }
 
 /// <summary>The fence for People First, as ReadOnlyGraph is for the calendar: reads pass, a write is refused (a bug,
@@ -89,7 +98,12 @@ public sealed class ReadOnlyPeopleFirst(IPeopleFirstApi inner) : IPeopleFirstApi
 
     public JsonNode? Get(string path) => inner.Get(path);
 
+    public (JsonNode? Body, string? ETag) GetWithEtag(string path) => inner.GetWithEtag(path);
+
     public JsonNode? Post(string path, JsonObject body) => throw new WriteRefusedException($"POST people-first:{path}");
+
+    public JsonNode? Put(string path, JsonObject body, IReadOnlyDictionary<string, string> headers) =>
+        throw new WriteRefusedException($"PUT people-first:{path}");
 }
 
 /// <summary>Leave from People First: who's off, when, and what the calendar entry is called.

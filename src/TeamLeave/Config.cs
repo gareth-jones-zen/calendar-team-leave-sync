@@ -94,6 +94,37 @@ public sealed class LeaveLeftSettings
     public string Region { get; init; } = "england-and-wales";
 }
 
+/// <summary>Someone who could be proposed as your delegate: the name People First's delegate search finds them by, and
+/// their work email (their Outlook free/busy says whether they're in).</summary>
+public sealed record DelegateCandidate(string Name, string Email);
+
+/// <summary>[delegation] (1.18.0): the automation around People First delegation. With no section, or every key at its
+/// default, nothing happens by itself: <c>delegate status</c>, <c>search</c>, <c>propose</c> and <c>approved</c> read
+/// only, and <c>delegate set</c> and <c>clear</c> change the setting only when you run them with --yes. Whatever these
+/// say, the rules' leave approvals stand down while a delegation calendar-team-leave-sync set is on.</summary>
+public sealed class DelegationSettings
+{
+    public static readonly string[] Keys = ["propose", "propose_days", "candidates", "fallback", "return_check"];
+
+    /// <summary>A sync raises a <c>delegation-proposed</c> review item, once, for leave of at least [leave]
+    /// min_working_days whose last working day before is within <see cref="ProposeDays"/>.</summary>
+    public bool Propose { get; init; }
+
+    public int ProposeDays { get; init; } = 14;
+
+    /// <summary>Who may be proposed, in order of preference: whoever is in for most of the leave is recommended, a tie
+    /// going to the one listed first.</summary>
+    public List<DelegateCandidate> Candidates { get; init; } = [];
+
+    /// <summary>Proposed last (your manager, say): recommended only when no candidate is in for more than half the
+    /// leave.</summary>
+    public List<DelegateCandidate> Fallback { get; init; } = [];
+
+    /// <summary>A sync on or after a delegation's end date checks it's off, clears it if it's still the one
+    /// calendar-team-leave-sync set, and raises what the delegate approved.</summary>
+    public bool ReturnCheck { get; init; }
+}
+
 /// <summary>The settings file: whose leave, how it looks in your calendar, and when it runs. The same file the Python
 /// version read, read the same way: paths come out as the same text, so the state file, log, locks and hook are shared.
 ///
@@ -267,6 +298,18 @@ public sealed partial class Config
     /// <summary>[leave_left]: the leave-left command's settings (always set: the defaults with no section).</summary>
     public LeaveLeftSettings LeaveLeft { get; set; } = new();
 
+    /// <summary>[delegation], or null: no automation around People First delegation (1.18.0).</summary>
+    public DelegationSettings? Delegation { get; set; }
+
+    /// <summary>[leave]: what counts as your own leave in your calendar, the shared rules (CalendarDays), as out-of-office
+    /// and meeting-preps read them. A base's [leave] fills in only when this file has a [leave] section (an empty one is
+    /// enough).</summary>
+    public CalendarDays.LeaveSettings Leave { get; set; } = new();
+
+    /// <summary>[leave] min_working_days: weekdays away (bank holidays joined, half days 0.5) before a delegation is
+    /// proposed, as meeting-preps' before-you-go pack counts them.</summary>
+    public double MinWorkingDays { get; set; } = 5;
+
     /// <summary>[review], or null: no review queue. Gets an item per change, when after_run would run.</summary>
     public ReviewQueue.ReviewSettings? Review { get; set; }
 
@@ -357,7 +400,7 @@ public sealed partial class Config
     [
         "login_hint", "tenant", "msal_cache", "state_file", "log_file", "after_run", "days_ahead", "long_range_months_ahead", "max_deletes",
         "every_minutes", "hours", "weekdays", "time_zone", "people_first", "types", "titles", "event", "names", "approvals",
-        "review", "leave_left", "journal_file", WinBackground.Settling.SettingName, WinBackground.Pause.SettingName,
+        "review", "leave_left", "delegation", "leave", "journal_file", WinBackground.Settling.SettingName, WinBackground.Pause.SettingName,
     ];
 
     /// <summary>parse(raw, path): the settings from a TOML table, checked as Python checks them.</summary>
@@ -487,6 +530,10 @@ public sealed partial class Config
             config.Approvals = ParseApprovals(approvals, full);
         if (raw.TryGetValue("leave_left", out var leaveLeft))
             config.LeaveLeft = ParseLeaveLeft(leaveLeft, full);
+        if (raw.TryGetValue("delegation", out var delegation))
+            config.Delegation = ParseDelegation(delegation, full);
+        if (raw.TryGetValue("leave", out var leave))
+            (config.Leave, config.MinWorkingDays) = ParseLeave(leave, full);
         if (raw.TryGetValue("review", out var review))
         {
             try
@@ -538,6 +585,91 @@ public sealed partial class Config
             Notify = Flag("notify", defaults.Notify),
         };
         return settings;
+    }
+
+    /// <summary>[delegation], checked strictly as [approvals] is: it can hand your approvals to someone.</summary>
+    private static DelegationSettings ParseDelegation(object? value, string full)
+    {
+        if (value is not TomlTable table)
+            throw new PyValueError($"{full}: delegation must be a [delegation] table.");
+        foreach (var key in table.Keys)
+            if (!DelegationSettings.Keys.Contains(key))
+                throw new PyValueError($"{key} under [delegation] in {full} isn't a setting calendar-team-leave-sync knows (it knows "
+                                       + $"{string.Join(", ", DelegationSettings.Keys)}).");
+        var defaults = new DelegationSettings();
+        bool Flag(string key, bool fallback) => !table.TryGetValue(key, out var v) ? fallback
+            : v is bool b ? b : throw new PyValueError($"{key} under [delegation] in {full} should be true or false (no quotes).");
+        List<DelegateCandidate> People(string key)
+        {
+            if (!table.TryGetValue(key, out var v))
+                return [];
+            IEnumerable<object?> items = v switch
+            {
+                TomlArray array => array,
+                TomlTableArray tables => tables,
+                _ => throw new PyValueError($"{key} under [delegation] in {full} should be a list, as "
+                                            + "[ { name = \"Alex Example\", email = \"alex@example.com\" } ]."),
+            };
+            var output = new List<DelegateCandidate>();
+            foreach (var item in items)
+            {
+                if (item is not TomlTable person)
+                    throw new PyValueError($"Each of {key} under [delegation] in {full} should be {{ name = ..., email = ... }}.");
+                foreach (var k in person.Keys)
+                    if (k is not ("name" or "email"))
+                        throw new PyValueError($"{k} in {key} under [delegation] in {full} isn't name or email.");
+                var name = person.TryGetValue("name", out var n) && n is string { Length: > 0 } s && PyStr.Strip(s).Length > 0 ? PyStr.Strip(s)
+                    : throw new PyValueError($"Each of {key} under [delegation] in {full} needs a name, as People First's delegate search finds them.");
+                var email = person.TryGetValue("email", out var e) && e is string { Length: > 0 } m && m.Contains('@') ? PyStr.Strip(m)
+                    : throw new PyValueError($"{name} in {key} under [delegation] in {full} needs an email address (their free/busy says if they're in).");
+                if (output.Any(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    throw new PyValueError($"{name} is in {key} under [delegation] in {full} twice.");
+                output.Add(new DelegateCandidate(name, email));
+            }
+            return output;
+        }
+        var days = defaults.ProposeDays;
+        if (table.TryGetValue("propose_days", out var d))
+            days = d is long l && l is >= 1 and <= 90 ? (int)l
+                : throw new PyValueError($"propose_days under [delegation] in {full} should be a whole number of days, 1 to 90.");
+        var settings = new DelegationSettings
+        {
+            Propose = Flag("propose", defaults.Propose),
+            ProposeDays = days,
+            Candidates = People("candidates"),
+            Fallback = People("fallback"),
+            ReturnCheck = Flag("return_check", defaults.ReturnCheck),
+        };
+        if (settings.Propose && settings.Candidates.Count + settings.Fallback.Count == 0)
+            throw new PyValueError($"propose under [delegation] in {full} needs someone to propose: candidates (or fallback).");
+        foreach (var person in settings.Fallback)
+            if (settings.Candidates.Any(c => string.Equals(c.Name, person.Name, StringComparison.OrdinalIgnoreCase)))
+                throw new PyValueError($"{person.Name} is both a candidate and a fallback under [delegation] in {full}.");
+        return settings;
+    }
+
+    /// <summary>[leave]: the shared keys (CalendarDays), and this tool's own min_working_days.</summary>
+    private static (CalendarDays.LeaveSettings Rules, double MinWorkingDays) ParseLeave(object? value, string full)
+    {
+        if (value is not TomlTable table)
+            throw new PyValueError($"{full}: leave must be a [leave] table.");
+        CalendarDays.LeaveSettings rules;
+        try
+        {
+            rules = CalendarDays.LeaveSettings.Parse(table, full, ["min_working_days"]);
+        }
+        catch (FormatException error)
+        {
+            throw new PyValueError(error.Message, error);
+        }
+        var minimum = 5.0;
+        if (table.TryGetValue("min_working_days", out var m))
+        {
+            minimum = m switch { long l => l, double x => x, _ => double.NaN };
+            if (!(minimum >= 0.5 && minimum <= 366))
+                throw new PyValueError($"min_working_days under [leave] in {full} should be a number of days, 0.5 to 366.");
+        }
+        return (rules, minimum);
     }
 
     /// <summary>[leave_left], checked strictly as [approvals] is: a misspelt key is an error rather than ignored.</summary>

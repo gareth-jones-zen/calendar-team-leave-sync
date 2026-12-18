@@ -18,14 +18,18 @@ namespace TeamLeave;
 /// door also keeps one <c>pause/held</c> item counting them.</item>
 /// <item><b><c>approve ID --yes</c></b> is by hand (<see cref="Actor.Hand"/>): a soft pause lets it go with one line
 /// saying so; a hard pause, or a pause file that won't read, refuses it (exit 2, nothing sent).</item>
+/// <item><b>The delegation setting</b> (1.18.0): <c>delegate set</c> and <c>clear</c> with --yes are by hand, as approve
+/// is; the return check's automatic switch-off is <see cref="Actor.Auto"/>, held while paused and tried again by the
+/// first sync after it (re-derived: nothing to replay).</item>
 /// </list>
-/// No outbound guard: People First's approval carries no text, and the calendar entries are the owner's own (the
+/// No outbound guard: People First's approval and the delegation setting carry no text, and the calendar entries are the owner's own (the
 /// outbound-guard design: "wired only if a comment field appears").
 /// </summary>
 public sealed class Pausing
 {
     public const string EntryWrite = "leave entry";
     public const string ApprovalWrite = "leave approval";
+    public const string DelegationWrite = "people first delegation";
 
     private readonly LibDoor entries;
     private readonly LibDoor approvals;
@@ -83,6 +87,13 @@ public sealed class Pausing
 
     /// <summary>An approval by hand (<c>approve ID --yes</c>): the door's pass, to refuse (exit 2) or say and go.</summary>
     public DoorPass ApproveByHand() => approvals.Check(Actor.Hand, ApprovalWrite);
+
+    /// <summary>A change to the delegation setting by hand (<c>delegate set</c> or <c>clear</c> with --yes): the door's
+    /// pass, to refuse (exit 2) or say and go.</summary>
+    public DoorPass DelegateByHand() => approvals.Check(Actor.Hand, DelegationWrite);
+
+    /// <summary>The return check's switch-off, about to be sent by a sync: true when it's held (logged by the door).</summary>
+    public bool HoldsDelegationClear() => !approvals.Check(Actor.Auto, DelegationWrite).Go;
 
     /// <summary>Whether a sync would hold its writes now (for approve's "in your calendar in a minute").</summary>
     public bool SyncHeld() => Pause.Read(path).For(Cli.Prog, clock()).Holds(Actor.Auto);

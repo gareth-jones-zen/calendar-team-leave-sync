@@ -29,14 +29,18 @@ public interface IGraph
 public sealed class WriteRefusedException(string what) : Exception($"Refused a write ({what}): this run may only read.");
 
 /// <summary>The fence under the write door: the planner reads the calendar only through this, which passes GETs
-/// (pages) and refuses everything else. Only a Live write door holds the Graph underneath it.</summary>
+/// (pages) and one POST that only reads (getSchedule: colleagues' free/busy, for a delegation proposal, 1.18.0), and
+/// refuses everything else. Only a Live write door holds the Graph underneath it.</summary>
 public sealed class ReadOnlyGraph(IGraph inner) : IGraph
 {
+    /// <summary>Free/busy: a POST that changes nothing.</summary>
+    public const string GetSchedule = "/me/calendar/getSchedule";
+
     public IEnumerable<JsonObject> Pages(string url, IReadOnlyList<string> scopes, IReadOnlyDictionary<string, string> headers) =>
         inner.Pages(url, scopes, headers);
 
     public JsonObject Send(string method, string url, JsonObject? body, IReadOnlyList<string> scopes, IReadOnlyDictionary<string, string> headers) =>
-        method == "GET" ? inner.Send(method, url, body, scopes, headers) : throw new WriteRefusedException($"{method} {url}");
+        method == "GET" || (method == "POST" && url == GetSchedule) ? inner.Send(method, url, body, scopes, headers) : throw new WriteRefusedException($"{method} {url}");
 
     public void Token() => inner.Token();
 }
@@ -85,7 +89,8 @@ public sealed class M365GraphClient(GraphClient client) : IGraph
     {
         var bytes = body is null ? null : Encoding.UTF8.GetBytes(PyJson.Dump(body));
         var verb = new HttpMethod(method);
-        var policy = verb == HttpMethod.Patch ? GraphRetryPolicy.Read : GraphRetryPolicy.For(verb);
+        // getSchedule only reads, so it retries as a read does.
+        var policy = verb == HttpMethod.Patch || url == ReadOnlyGraph.GetSchedule ? GraphRetryPolicy.Read : GraphRetryPolicy.For(verb);
         var reply = Client.SendRawAsync(verb, url, bytes, "application/json", policy, scopes, headers)
             .GetAwaiter().GetResult();
         if (!reply.IsSuccess)
@@ -126,11 +131,16 @@ public sealed record WriteCall(string Method, string Url, JsonObject? Body)
     public string Text => Body is null ? $"{Method} {Url}" : $"{Method} {Url} {PyJson.Dump(Body)}";
 }
 
-/// <summary>Every write to People First (an approval) goes through one of these, from the write door.</summary>
+/// <summary>Every write to People First (an approval; the delegation setting, 1.18.0) goes through one of these, from
+/// the write door.</summary>
 public interface IPeopleFirstWriter
 {
     /// <summary>POST a body to a path under /api/v1, once. Live: People First's reply; Journal: null, nothing sent.</summary>
     JsonNode? Post(string path, JsonObject body);
+
+    /// <summary>PUT a record back to its own link under /api/v1, once, with If-Match (the delegation setting, as People
+    /// First's web app saves it). Live: People First's reply; Journal: null, nothing sent.</summary>
+    JsonNode? Put(string path, JsonObject body, IReadOnlyDictionary<string, string> headers);
 }
 
 /// <summary>The writer for one mode. Live writes through the given (unfenced) Graph, and to People First through the
@@ -161,12 +171,14 @@ public sealed class WriteDoor
     /// Journal records the call and sends nothing; Refuse throws.</summary>
     public IPeopleFirstWriter PeopleFirst(IPeopleFirstApi api) => peopleFirst(api);
 
-    private static IPeopleFirstWriter LivePeopleFirst(IPeopleFirstApi api) => new PeopleFirstWrites(api.Post);
+    private static IPeopleFirstWriter LivePeopleFirst(IPeopleFirstApi api) => new PeopleFirstWrites(api.Post, api.Put);
 
-    private static WriteCall PeopleFirstCall(string path, JsonObject body) => new("POST", PeopleFirstPrefix + path, (JsonObject)body.DeepClone());
+    private static WriteCall PeopleFirstCall(string path, JsonObject body, string method = "POST") =>
+        new(method, PeopleFirstPrefix + path, (JsonObject)body.DeepClone());
 
     private static readonly Func<IPeopleFirstApi, IPeopleFirstWriter> RefusePeopleFirst =
-        _ => new PeopleFirstWrites((path, _) => throw new WriteRefusedException($"POST {PeopleFirstPrefix}{path}"));
+        _ => new PeopleFirstWrites((path, _) => throw new WriteRefusedException($"POST {PeopleFirstPrefix}{path}"),
+            (path, _, _) => throw new WriteRefusedException($"PUT {PeopleFirstPrefix}{path}"));
 
     public static WriteDoor Live(IGraph graph, string timeZone) =>
         new(WriteMode.Live, new GraphWrites((call, scopes, headers) => graph.Send(call.Method, call.Url, call.Body, scopes, headers), timeZone), [],
@@ -187,6 +199,10 @@ public sealed class WriteDoor
         }, timeZone), journal, _ => new PeopleFirstWrites((path, body) =>
         {
             Record(PeopleFirstCall(path, body));
+            return null;
+        }, (path, body, _) =>
+        {
+            Record(PeopleFirstCall(path, body, "PUT"));
             return null;
         }));
     }
@@ -221,9 +237,12 @@ public sealed class WriteDoor
 }
 
 /// <summary>People First writes, sent to People First or to a sink.</summary>
-internal sealed class PeopleFirstWrites(Func<string, JsonObject, JsonNode?> send) : IPeopleFirstWriter
+internal sealed class PeopleFirstWrites(Func<string, JsonObject, JsonNode?> send,
+    Func<string, JsonObject, IReadOnlyDictionary<string, string>, JsonNode?> put) : IPeopleFirstWriter
 {
     public JsonNode? Post(string path, JsonObject body) => send(path, body);
+
+    public JsonNode? Put(string path, JsonObject body, IReadOnlyDictionary<string, string> headers) => put(path, body, headers);
 }
 
 /// <summary>The Graph calls for each write, exactly as calendar.py made them, sent to a Graph or to a sink.</summary>

@@ -102,8 +102,24 @@ public static class Runner
     /// <summary>People First signed in for a run, as ReadPeopleFirst signs in: the token from a hidden Edge, then the API
     /// (dispose it when done).</summary>
     public static IPeopleFirstApi OpenPeopleFirst(Config config, Action<string> log) =>
-        new PeopleFirstApi(PeopleFirstClient.Session.OpenAsync(config.PeopleFirst,
-            new PeopleFirstClient.SessionOptions { Log = log, LockWaitSeconds = LockWaitSeconds }).GetAwaiter().GetResult());
+        OpenPeopleFirst(config, log, put: config.Delegation?.ReturnCheck == true);
+
+    /// <summary>As OpenPeopleFirst; with <paramref name="put"/>, through <see cref="DelegationHttp"/>'s client, so the
+    /// delegation setting can be saved (delegate set and clear, and a sync with [delegation] return_check on).</summary>
+    public static IPeopleFirstApi OpenPeopleFirst(Config config, Action<string> log, bool put)
+    {
+        var http = put ? DelegationHttp.Create() : null;
+        try
+        {
+            return new PeopleFirstApi(PeopleFirstClient.Session.OpenAsync(config.PeopleFirst,
+                new PeopleFirstClient.SessionOptions { Log = log, LockWaitSeconds = LockWaitSeconds, Http = http }).GetAwaiter().GetResult(), put, http);
+        }
+        catch
+        {
+            http?.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>sync_once(): read, plan and (unless dry run) write through the door. Throws on any failure or safety
     /// stop, having written nothing for a failed read or a stop.
@@ -121,24 +137,41 @@ public static class Runner
         List<Person> people;
         List<Absence> absences;
         JsonObject? approvals = null;
-        if (config.Approvals is null)
+        JsonObject? delegation = null;
+        var delegating = DelegationRun.Reads(config, state);
+        if (config.Approvals is null && !delegating)
             (people, absences) = read(config, today, log);
         else
         {
             if (open is null)
-                throw new InvalidOperationException("[approvals] needs People First opened for the run.");
+                throw new InvalidOperationException("[approvals] and [delegation] need People First opened for the run.");
             var api = open(config, log);
             try
             {
                 var fenced = new ReadOnlyPeopleFirst(api);
                 var found = Leave.ReadAll(config, fenced, today, log);
-                var done = Approvals.Process(config, found, fenced, door.PeopleFirst(api), door.Mode, dryRun, state ?? [], today,
-                    now ?? DateTime.Now, log, dryRun ? null : s => SaveState(config, s), alert, gate is null ? null : gate.HoldsApproval);
+                string? standDown = null;
+                if (delegating)   // 1.18.0: before approvals, so they stand down while delegation is on
+                {
+                    var had = state is not null && Delegation.Mine(state) is not null;
+                    var step = DelegationRun.Run(config, graph, api, fenced, door, found, state ?? [], today, now ?? DateTime.Now, dryRun, log,
+                        gate, dryRun ? null : s => SaveState(config, s));
+                    standDown = step.StandDown;
+                    if (config.Delegation is not null || had || standDown is not null || DelegationRun.HasNews(step.Report))
+                        delegation = step.Report;
+                }
                 people = found.People;
-                absences = [.. found.Absences.Where(a => !done.Approved.Any(n => n.Id == a.Id)), .. done.Approved];
-                approvals = done.Report;
-                if (!dryRun && state is not null)   // 1.4.0: what digest checks a People First digest against
-                    Digest.Note(state, found.Requests.Select(r => (r.Person, r.Start, r.End, "waiting")), now ?? DateTime.Now);
+                absences = found.Absences;
+                if (config.Approvals is not null)
+                {
+                    var done = Approvals.Process(config, found, fenced, door.PeopleFirst(api), door.Mode, dryRun, state ?? [], today,
+                        now ?? DateTime.Now, log, dryRun ? null : s => SaveState(config, s), alert, gate is null ? null : gate.HoldsApproval,
+                        standDown);
+                    absences = [.. found.Absences.Where(a => !done.Approved.Any(n => n.Id == a.Id)), .. done.Approved];
+                    approvals = done.Report;
+                    if (!dryRun && state is not null)   // 1.4.0: what digest checks a People First digest against
+                        Digest.Note(state, found.Requests.Select(r => (r.Person, r.Start, r.End, "waiting")), now ?? DateTime.Now);
+                }
             }
             finally
             {
@@ -156,6 +189,8 @@ public static class Runner
         var report = Sync.Report(config, plan, dryRun);
         if (approvals is not null)
             report["approvals"] = approvals;
+        if (delegation is not null)
+            report["delegation"] = delegation;
         return report;
     }
 
@@ -261,11 +296,15 @@ public static class Runner
                     fresh["approvals"] = records.DeepClone();   // kept while [approvals] is on; dropped with it
                 if (state["seen"] is JsonObject seen)
                     fresh["seen"] = seen.DeepClone();           // 1.4.0: requests and leave a sync read, for digest
+                foreach (var key in new[] { Delegation.StateKey, Delegation.ProposedKey })
+                    if (state[key] is JsonObject kept)
+                        fresh[key] = kept.DeepClone();          // 1.18.0: the delegation it set, and what it's proposed
                 SaveState(config, fresh);
             }
         }
         var changed = new[] { "added", "changed", "removed", "adopted" }.Any(key => report[key]!.AsArray().Count > 0)
-                      || Approvals.HasNews(report["approvals"] as JsonObject);
+                      || Approvals.HasNews(report["approvals"] as JsonObject)
+                      || DelegationRun.HasNews(report["delegation"] as JsonObject);
         if (hook && !dryRun && changed)
         {
             if (config.AfterRun.Count > 0)
@@ -358,6 +397,7 @@ public static class Runner
                 }));
             }
         }
+        output.AddRange(DelegationRun.ReviewItems(report["delegation"] as JsonObject));   // 1.18.0
         return output;
     }
 
@@ -416,7 +456,7 @@ public static class Runner
 
 /// <summary>PeopleFirstClient's Api, as the planner reads it: each answer re-read as Python's json.loads would read it.
 /// Post is PeopleFirstClient's PostAsync: never resent.</summary>
-public sealed class PeopleFirstApi(PeopleFirstClient.Api api) : IPeopleFirstApi, IDisposable
+public sealed class PeopleFirstApi(PeopleFirstClient.Api api, bool canPut = false, HttpClient? http = null) : IPeopleFirstApi, IDisposable
 {
     public string Me() => api.MeAsync().GetAwaiter().GetResult();
 
@@ -432,5 +472,39 @@ public sealed class PeopleFirstApi(PeopleFirstClient.Api api) : IPeopleFirstApi,
     public JsonNode? Post(string path, JsonObject body) =>
         PyJson.Parse(api.PostAsync(path, JsonNode.Parse(PyJson.Dump(body))!).GetAwaiter().GetResult().GetRawText());
 
-    public void Dispose() => api.Dispose();
+    public (JsonNode? Body, string? ETag) GetWithEtag(string path)
+    {
+        var (body, etag) = api.GetWithEtagAsync(path).GetAwaiter().GetResult();
+        return (PyJson.Parse(body.GetRawText()), etag);
+    }
+
+    /// <summary>The delegation setting's PUT, with If-Match: PeopleFirstClient's PostAsync (one try, every failure
+    /// classified) carrying <see cref="DelegationHttp.Marker"/>, which DelegationHttp's client sends as a PUT. Refused
+    /// unless People First was opened with that client, so it can never go out as a POST.</summary>
+    public JsonNode? Put(string path, JsonObject body, IReadOnlyDictionary<string, string> headers)
+    {
+        if (!canPut)
+            throw new NotSupportedException("People First wasn't opened to change the delegation setting, so nothing was sent.");
+        var all = new Dictionary<string, string>(headers) { [DelegationHttp.Marker] = "PUT" };
+        try
+        {
+            return PyJson.Parse(api.PostAsync(path, JsonNode.Parse(PyJson.Dump(body))!, all).GetAwaiter().GetResult().GetRawText());
+        }
+        catch (PeopleFirstClient.PeopleFirstDeliveryUnknownException error)   // the library names it a POST: it went as a PUT
+        {
+            throw new PeopleFirstClient.PeopleFirstDeliveryUnknownException(AsPut(error.Message), error) { Status = error.Status };
+        }
+        catch (PeopleFirstClient.PeopleFirstException error) when (error is not PeopleFirstClient.SignInNeededException)
+        {
+            throw new PeopleFirstClient.PeopleFirstException(AsPut(error.Message), error) { Status = error.Status, NeverSent = error.NeverSent };
+        }
+    }
+
+    private static string AsPut(string message) => message.Replace("POST ", "PUT ", StringComparison.Ordinal);
+
+    public void Dispose()
+    {
+        api.Dispose();
+        http?.Dispose();
+    }
 }

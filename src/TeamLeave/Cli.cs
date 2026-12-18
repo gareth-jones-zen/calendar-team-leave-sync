@@ -30,6 +30,10 @@ public sealed class CliHost
     /// <summary>People First signed in for a run: with [approvals] (sync, approvals) and for approve.</summary>
     public PeopleFirstOpener OpenPeopleFirst { get; init; } = Runner.OpenPeopleFirst;
 
+    /// <summary>People First signed in to change the delegation setting (delegate set and clear --yes, live): its
+    /// client sends the setting's PUT (<see cref="DelegationHttp"/>).</summary>
+    public PeopleFirstOpener OpenPeopleFirstToWrite { get; init; } = (config, log) => Runner.OpenPeopleFirst(config, log, put: true);
+
     public Action<Config>? PeopleFirstSignIn { get; init; }
     public Action<string, IEnumerable<string>> Notify { get; init; } = Toast.Notify;
     public HookRunner? HookRunner { get; init; }
@@ -59,7 +63,7 @@ public static class Cli
     public const string Prog = "calendar-team-leave-sync";
 
     private const string Usage = "usage: calendar-team-leave-sync [-h] [--version] [--config CONFIG]\n"
-        + "                  {config,sign-in,sync,approvals,approve,leave-left,digest,status,autostart,capabilities} ...";
+        + "                  {config,sign-in,sync,approvals,approve,leave-left,delegate,digest,status,autostart,capabilities} ...";
 
     private const string Help = """
         calendar-team-leave-sync: your reports' approved leave, copied from People First into your Outlook calendar.
@@ -78,6 +82,11 @@ public static class Cli
         calendar-team-leave-sync approve ID --yes        approve it, whatever the rules say
         calendar-team-leave-sync leave-left              each report's annual leave this year: allowance, taken,
                                            booked, waiting and left to book (reads only)
+        calendar-team-leave-sync delegate status         whether your approvals are delegated in People First (reads only)
+        calendar-team-leave-sync delegate set NAME --until DATE --yes
+                                           delegate your approvals to NAME until DATE (without --yes, a
+                                           preview); delegate clear --yes switches it off
+        calendar-team-leave-sync delegate propose        who to delegate to for your next leave (reads only)
         calendar-team-leave-sync digest                  People First's daily notifications email (as JSON on stdin): exit 0
                                            if it's only leave requests calendar-team-leave-sync has seen, 75 if one isn't
                                            seen yet, 1 for anything else (a mail-triage handler)
@@ -86,10 +95,11 @@ public static class Cli
         calendar-team-leave-sync capabilities            what it honours, one per line (pause)
 
         While right-hand pause is in force (pause_file), a sync writes no calendar entry and approves nothing by rule
-        (each such request is left with you); approve ID --yes goes through a soft pause and is refused by a hard one.
+        (each such request is left with you); approve ID --yes goes through a soft pause and is refused by a hard one,
+        as delegate set and clear --yes are.
 
         positional arguments:
-          {config,sign-in,sync,approvals,approve,leave-left,digest,status,autostart,capabilities}
+          {config,sign-in,sync,approvals,approve,leave-left,delegate,digest,status,autostart,capabilities}
             config              create the settings file if missing, and say where it
                                 is
             sign-in             sign in to Microsoft and People First (opens windows)
@@ -99,6 +109,8 @@ public static class Cli
             approve             approve one leave request by its People First id
                                 (--yes; without it, a preview)
             leave-left          each report's annual leave left to book (read only)
+            delegate            People First delegation: status, search, propose,
+                                set, clear, approved
             digest              check a People First digest email against what
                                 calendar-team-leave-sync has seen (stdin: the email as JSON)
             status              the last run, and the scheduled task
@@ -129,7 +141,7 @@ public static class Cli
                                 and notify problems
         """;
 
-    private static readonly string[] Commands = ["config", "sign-in", "sync", "approvals", "approve", "leave-left", "digest", "status", "autostart", "capabilities"];
+    private static readonly string[] Commands = ["config", "sign-in", "sync", "approvals", "approve", "leave-left", "delegate", "digest", "status", "autostart", "capabilities"];
 
     public static string Version =>
         typeof(Cli).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown";
@@ -141,7 +153,8 @@ public static class Cli
     }
 
     internal sealed record Args(string? Config, string Command, bool DryRun, bool Adopt, bool Hook, bool Json, bool Scheduled,
-        long? MaxDeletes, string? Action, WriteMode Writes, string? Journal, bool Yes = false, int? Year = null);
+        long? MaxDeletes, string? Action, WriteMode Writes, string? Journal, bool Yes = false, int? Year = null, string? Target = null,
+        string? Until = null, string? Since = null, bool Replace = false, string? From = null);
 
     public static int Run(string[] argv, CliHost host)
     {
@@ -185,6 +198,8 @@ public static class Cli
                     return ApproveCommand(config, args, host);
                 case "leave-left":
                     return LeaveLeftCommand(config, args, host);
+                case "delegate":
+                    return DelegateCli.Run(config, args, host);
                 case "digest":
                     var (code, note) = Digest.Check(config, Runner.LoadState(config), host.In.ReadToEnd());
                     Print(host.Out, note);
@@ -260,6 +275,12 @@ public static class Cli
             Print(output, $"  Hand-made, matches no approved leave in People First: {Py.Str(item!["text"])}");
         if (report["approvals"] is JsonObject approvals)
             PrintApprovals(output, approvals, detail: false);
+        if (report["delegation"] is JsonObject delegation)
+        {
+            Print(output, $"  {Capital(Py.Str(delegation["summary"]))}");
+            foreach (var item in delegation["items"] as JsonArray ?? [])
+                Print(output, $"    {Py.Str(item!["title"])}");
+        }
     }
 
     /// <summary>The approvals part of a report: a line per request, with the reasons for anything that needs you, and
@@ -696,7 +717,7 @@ public static class Cli
     }
 
     /// <summary>print(): a line, with "\n" written as "\r\n" as Python's stdout does on Windows.</summary>
-    private static void Print(TextWriter writer, string text)
+    internal static void Print(TextWriter writer, string text)
     {
         try
         {
@@ -718,6 +739,7 @@ public static class Cli
         "approvals" => "usage: calendar-team-leave-sync approvals [-h] [--json]",
         "approve" => ApproveUsage,
         "leave-left" => LeaveLeftUsage,
+        "delegate" => DelegateUsage,
         _ => $"usage: calendar-team-leave-sync {command} [-h]",
     };
 
@@ -750,8 +772,42 @@ public static class Cli
               --year YEAR  the leave year People First has on 1 January of YEAR (default: today's)
               --json       print it as JSON
             """.TrimEnd('\n', '\r'),
+        "delegate" => DelegateUsage + "\n\n" + """
+            People First delegation: hand your manager rights (approving absence, time and claims requests) to one
+            colleague while you're away. People First has no start date: it starts when it's saved, and ends on its end
+            date.
+
+              status                    whether it's on, to whom and until when, and whether calendar-team-leave-sync set it
+              search NAME               who People First lets you delegate to, by name
+              propose [--from DATE]     your next leave of [leave] min_working_days or more (or the one holding DATE),
+                                        who of [delegation] candidates is in, and who to delegate to
+              set NAME --until DATE     delegate to NAME until DATE (a preview; --yes does it)
+              clear                     switch delegation off (a preview; --yes does it)
+              approved --since DATE     what a delegate changed in your team's leave since DATE
+
+            set and clear --yes read the setting, write it once (never resent) and read it back; a hard pause refuses
+            them. They never replace or switch off a delegation calendar-team-leave-sync didn't set unless --replace is
+            given too. Every other action only reads.
+
+            positional arguments:
+              {status,search,set,clear,propose,approved}
+              name           the delegate's name, as People First shows it (search, set)
+
+            options:
+              -h, --help     show this help message and exit
+              --until DATE   set: the end date People First is given (as 2027-01-04)
+              --since DATE   approved: from this day (as 2027-01-04)
+              --from DATE    propose: the leave that holds this day
+              --yes          set, clear: do it; without this, a preview that changes nothing
+              --replace      set, clear: even if calendar-team-leave-sync didn't set the delegation that's on
+              --json         print it as JSON
+            """.TrimEnd('\n', '\r'),
         _ => $"usage: calendar-team-leave-sync {command} [-h]\n\noptions:\n  -h, --help  show this help message and exit",
     };
+
+    private const string DelegateUsage = "usage: calendar-team-leave-sync delegate [-h] [--until DATE] [--since DATE] [--from DATE]\n"
+        + "                       [--yes] [--replace] [--json]\n"
+        + "                       {status,search,set,clear,propose,approved} [name]";
 
     private const string LeaveLeftUsage = "usage: calendar-team-leave-sync leave-left [-h] [--year YEAR] [--json]";
 
@@ -809,12 +865,13 @@ public static class Cli
             "approvals" => ["--help", "--json"],
             "approve" => ["--help", "--yes"],
             "leave-left" => ["--help", "--json", "--year"],
+            "delegate" => ["--help", "--json", "--yes", "--until", "--since", "--from", "--replace"],
             _ => ["--help"],
         };
-        bool dryRun = false, adopt = false, hook = false, json = false, scheduled = false, yes = false;
+        bool dryRun = false, adopt = false, hook = false, json = false, scheduled = false, yes = false, replace = false;
         long? maxDeletes = null;
         int? year = null;
-        string? action = null;
+        string? action = null, target = null, until = null, since = null, from = null;
         var unrecognised = new List<string>();
         var onlyPositional = false;
         var sub = $"{Prog} {command}";
@@ -850,11 +907,24 @@ public static class Cli
                     case "--json": json = Flag(value, name, command); break;
                     case "--scheduled": scheduled = Flag(value, name, command); break;
                     case "--yes": yes = Flag(value, name, command); break;
+                    case "--replace": replace = Flag(value, name, command); break;
                     case "--year":
                         var given = value ?? (i + 1 < argv.Length && !IsOption(argv[i + 1]) ? argv[++i]
                             : throw new UsageError("argument --year: expected one argument", SubUsage(command), sub));
                         year = int.TryParse(given, NumberStyles.None, CultureInfo.InvariantCulture, out var y) && y is >= 2000 and <= 2100 ? y
                             : throw new UsageError($"argument --year: invalid year: {Py.ReprString(given)}", SubUsage(command), sub);
+                        break;
+                    case "--until" or "--since" or "--from":
+                        var date = value ?? (i + 1 < argv.Length && !IsOption(argv[i + 1]) ? argv[++i]
+                            : throw new UsageError($"argument {name}: expected one argument", SubUsage(command), sub));
+                        if (!DateOnly.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+                            throw new UsageError($"argument {name}: invalid date: {Py.ReprString(date)} (as 2027-01-04)", SubUsage(command), sub);
+                        if (name == "--until")
+                            until = date;
+                        else if (name == "--since")
+                            since = date;
+                        else
+                            from = date;
                         break;
                     case "--max-deletes":
                         var text = value ?? (i + 1 < argv.Length && !IsOption(argv[i + 1]) ? argv[++i]
@@ -871,13 +941,38 @@ public static class Cli
                 }
                 continue;
             }
-            if (command is "autostart" or "approve" && action is null)
+            if (command is "autostart" or "approve" or "delegate" && action is null)
                 action = arg;
+            else if (command == "delegate" && action is "search" or "set" && target is null)
+                target = arg;
             else
                 unrecognised.Add(arg);
         }
         if (command == "approve" && action is null)
             throw new UsageError("the following arguments are required: absence", SubUsage(command), sub);
+        if (command == "delegate")
+        {
+            if (action is null)
+                throw new UsageError("the following arguments are required: action", SubUsage(command), sub);
+            if (!DelegateCli.Actions.Contains(action))
+                throw new UsageError($"argument action: invalid choice: '{action}' (choose from {Quoted(DelegateCli.Actions)})", SubUsage(command), sub);
+            if (action is "search" or "set" && string.IsNullOrWhiteSpace(target))
+                throw new UsageError("the following arguments are required: name", SubUsage(command), sub);
+            if (action == "set" && until is null)
+                throw new UsageError("the following arguments are required: --until", SubUsage(command), sub);
+            if (action == "approved" && since is null)
+                throw new UsageError("the following arguments are required: --since", SubUsage(command), sub);
+            if (until is not null && action != "set")
+                throw new UsageError($"argument --until: only for set", SubUsage(command), sub);
+            if (since is not null && action != "approved")
+                throw new UsageError($"argument --since: only for approved", SubUsage(command), sub);
+            if (from is not null && action != "propose")
+                throw new UsageError($"argument --from: only for propose", SubUsage(command), sub);
+            if (replace && action is not ("set" or "clear"))
+                throw new UsageError($"argument --replace: only for set and clear", SubUsage(command), sub);
+            if (yes && action is not ("set" or "clear"))
+                throw new UsageError($"argument --yes: only for set and clear", SubUsage(command), sub);
+        }
         if (command == "autostart")
         {
             string[] choices = ["on", "off", "status"];
@@ -888,7 +983,8 @@ public static class Cli
         }
         if (unrecognised.Count > 0)
             throw new UsageError($"unrecognized arguments: {string.Join(' ', unrecognised)}");
-        return new Args(config, command, dryRun, adopt, hook, json, scheduled, maxDeletes, action, writes, journal, yes, year);
+        return new Args(config, command, dryRun, adopt, hook, json, scheduled, maxDeletes, action, writes, journal, yes, year, target, until, since,
+            replace, from);
     }
 
     // argparse treats "-5" as a value, not an option, when no option looks like a number

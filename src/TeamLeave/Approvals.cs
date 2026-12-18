@@ -260,14 +260,14 @@ public static partial class Approvals
     /// nothing either.</summary>
     public static ApprovalRun Process(Config config, LeaveRead read, IPeopleFirstApi reads, IPeopleFirstWriter writer, WriteMode mode,
         bool dryRun, JsonObject state, DateOnly today, DateTime now, Action<string> log, Action<JsonObject>? save = null,
-        Action<string, IEnumerable<string>>? alert = null, Func<string?>? paused = null)
+        Action<string, IEnumerable<string>>? alert = null, Func<string?>? paused = null, string? delegated = null)
     {
         var settings = config.Approvals ?? throw new InvalidOperationException("No [approvals] in the settings.");
         var recording = !dryRun && mode == WriteMode.Live;
         var act = settings.Act && !dryRun;
         var windowEnd = config.WindowEnd(today);
         var records = (JsonObject)(state["approvals"] as JsonObject ?? []).DeepClone();
-        List<JsonObject> approved = [], would = [], deferred = [], asked = [], unknown = [];
+        List<JsonObject> approved = [], would = [], deferred = [], asked = [], unknown = [], standing = [];
         var newlyApproved = new List<Absence>();
 
         void Persist()
@@ -295,6 +295,13 @@ public static partial class Approvals
         var attempts = 0;
         foreach (var request in read.Requests.OrderBy(r => r.Start).ThenBy(r => r.Id, StringComparer.Ordinal))
         {
+            // 1.18.0: while delegation is on in People First, the rules stand down, so two approvers never act on one
+            // request: nothing approved, recorded, raised or notified. The first run after it's off decides as usual.
+            if (delegated is not null)
+            {
+                standing.Add(Item(config, new Decision(request, false, [], [], WorkingDays(request.Start, request.End)), false, [delegated]));
+                continue;
+            }
             var record = records[request.Id] as JsonObject;
             var outcome = record is not null && SameDates(record, request) ? Outcome(record) : null;
             var decision = Decide(request, read.People, read.Away, History(reads, request.Id, log), today, windowEnd, settings);
@@ -378,6 +385,8 @@ public static partial class Approvals
         if (recording && settings.Notify && alert is not null && fresh.Count > 0)
             alert(fresh.Count == 1 ? "A leave request needs you" : $"{fresh.Count} leave requests need you",
                 fresh.Select(i => $"{Py.Str(i["text"])}: {i["reasons"]!.AsArray().Select(r => Py.Str(r)).FirstOrDefault()}"));
+        if (delegated is not null)
+            log($"approvals: standing down ({delegated})");
         log($"approvals: {read.Requests.Count} waiting, {approved.Count} approved, {would.Count} would be approved, {deferred.Count} left "
             + $"for the next run, {asked.Count} with you ({fresh.Count} new), {unknown.Count} unconfirmed");
 
@@ -390,6 +399,11 @@ public static partial class Approvals
             ["asked"] = Array(asked),
             ["unknown"] = Array(unknown),
         };
+        if (delegated is not null)
+        {
+            report["delegated"] = Array(standing);
+            report["stood_down"] = delegated;
+        }
         report["summary"] = Summary(report);
         return new ApprovalRun(report, newlyApproved);
     }
@@ -415,6 +429,8 @@ public static partial class Approvals
             parts.Add($"{Count("asked")} with you ({report["asked"]!.AsArray().Count(i => i!["new"]!.GetValue<bool>())} new)");
         if (Count("unknown") > 0)
             parts.Add($"{Count("unknown")} sent but not confirmed");
+        if (report["delegated"] is JsonArray { Count: > 0 } delegated)
+            parts.Add($"{delegated.Count} left to your delegate (the rules stand down while delegation is on)");
         return parts.Count == 0 ? "no leave requests waiting" : string.Join(", ", parts);
     }
 

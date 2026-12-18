@@ -16,6 +16,10 @@ calendar-team-leave-sync approvals             with [approvals]: what the rules 
 calendar-team-leave-sync approve ID            what approving one request yourself would do (writes nothing)
 calendar-team-leave-sync approve ID --yes      approve it
 calendar-team-leave-sync leave-left            each report's annual leave this year: taken, booked, waiting, left to book
+calendar-team-leave-sync delegate status       whether your approvals are delegated in People First, to whom, until when
+calendar-team-leave-sync delegate set "NAME" --until DATE --yes
+                                 delegate them while you're away (without --yes, a preview); delegate clear --yes ends it
+calendar-team-leave-sync delegate propose      who to delegate to for your next leave, from who's in (reads only)
 calendar-team-leave-sync digest                People First's notifications email (JSON on stdin): 0 if it's only leave requests
                                  calendar-team-leave-sync has seen (and likes), 75 if one isn't seen yet, 1 for anything else
 calendar-team-leave-sync capabilities          what it honours, one per line (pause)
@@ -70,6 +74,10 @@ url = "https://yourorg.people-first.com"
 - **`leave-left`** (below) reads a little more, by hand only and never in a sync: each report's occupancy, allowance
   summary and allowance details, and their listing for the leave year (and the next). Its figures are printed and
   nothing else: never logged, stored or notified.
+- **Delegation** (`delegate`, `[delegation]`, below): your own delegation setting (`/hrm/delegationsettings`), People
+  First's delegate search, a delegate's name (`/hrm/peopleextended/{id}`), and for a proposal your own calendar and
+  your candidates' free/busy (status and times only). The state file records the delegation it set as People First
+  ids and dates, never a name.
 - **With `[approvals]`** (below), the same listings give a little more, kept in memory only: the requests waiting for approval of its types, and who's away when (any absence that isn't rejected, as person and dates: never its type or state), for the cover rule. Each waiting request's history (`/hrm/absences/{id}/absenceChanges`) and approval template are read too. While a request is waiting, the state file records its id, the person's People First id, its dates and what was decided; the record goes once it's no longer waiting.
 
 ## What it writes
@@ -293,6 +301,111 @@ listing (approved or waiting, as dates and half days); other types, states and r
 It never reads the person-level `/hrm/people/{id}/absenceallowance*` endpoints (they leave out length of service and
 carry-over), `/hrm/absences/{id}` (it carries the reason), or the allowance adjustments (they show bought leave).
 
+## Delegating your approvals while you're away: `delegate` and `[delegation]` (1.18.0)
+
+People First lets you **"delegate your manager rights to a colleague whilst you're away"**: one person who can create
+and approve absence, time and claims requests on your behalf. It's your own setting, so no administrator is involved.
+**There's no start date** (it starts when it's saved) and **one delegate covers everything** (leave, time and claims).
+Only an end date can be set.
+
+| Command | What it does |
+|---|---|
+| `delegate status [--json]` | Whether it's on, to whom, until when, and whether calendar-team-leave-sync set it. Reads only |
+| `delegate search NAME [--json]` | Who People First's delegate search offers for a name (only these can be chosen). Reads only |
+| `delegate propose [--from DATE] [--json]` | Your next leave of at least `[leave] min_working_days` in the next 90 days (or the one holding `DATE`), who of `[delegation]`'s candidates is in for how much of it, who to delegate to and until when, what's already waiting for your approval, and the command that sets it. Reads only |
+| `delegate set NAME --until DATE` | A preview: who, until when, and what's on now. Changes nothing |
+| `delegate set NAME --until DATE --yes` | Delegates to `NAME` (exactly one person in People First's search: a full name as People First shows it, known-as or formal) until `DATE` |
+| `delegate clear [--yes]` | Switches it off (a preview without `--yes`) |
+| `delegate approved --since DATE [--json]` | What a delegate changed in your team's leave since `DATE` (each absence's history marks a delegate's changes with `isDelegate`). Reads only |
+
+**`set` and `clear` with `--yes`**, under the run lock:
+
+1. **Read the setting** with its version (ETag).
+2. **Never replace or clear a delegation it didn't set** (one you set in People First, or one set before the state file
+   knew about it): it says so and exits 2, unless you add `--replace`.
+3. **The pause gate** (by hand): a soft pause goes with a line saying so; a hard pause, or a pause file that won't
+   read, refuses it (exit 2, nothing sent).
+4. **Record it, then write it once**: `PUT /hrm/people/{you}/delegationsettings?annotate=t` with `If-Match`, the body
+   `{"delegationSetting": {"isDelegationEnabled": true, "absenceDelegatePersonId": "...", "endDate": "2027-01-04"}}`
+   (switching off sends `false` and the person and date empty). That's how People First's web app saves the form, read
+   from its code; it hasn't been sent to People First by this tool yet (see "Not yet tried" below).
+5. **Read it back.** People First showing it is the only "done". **A write that can't be confirmed (a 5xx, a timeout,
+   or not shown on reading back) is recorded as unconfirmed, raised as a `delegation-unconfirmed` item, and never sent
+   again**; the next sync reads it back and confirms it if it went through. A refusal (4xx; 412 if the setting changed
+   since it was read) changes nothing and records nothing.
+
+`--writes journal` records the PUT (`PUT people-first:/hrm/people/.../delegationsettings?annotate=t {...}`) and sends
+and records nothing. Each change sent is a journal line (`delegate`, `undelegate`), restricted, as approvals are.
+
+**People First's PUT**: PeopleFirstClient writes only with a POST, so `set` and `clear` open People First with an
+HttpClient of their own (`DelegationHttp`) that sends a POST carrying a marker header as a PUT, and takes the marker
+off. Everything else the library does is unchanged (the headers, one try, what each failure means); a People First
+opened any other way refuses the PUT. A `PutAsync` in the library would replace this.
+
+### Approvals by rule stand down while it's on
+
+**While delegation is on in People First, whoever set it, `[approvals]` approves nothing**, so two approvers never act
+on one request: every waiting request is listed as `delegated` in the report ("left to your delegate"), and nothing is
+approved, recorded, raised or notified. The first sync after it's off decides them as usual. With `act = true` a sync
+reads the setting each run (one GET); if it can't be read, approvals carry on unless the delegation
+calendar-team-leave-sync set may still be on, when they stand down too. `approve ID --yes` by hand still works.
+
+### `[delegation]`: the proposal and the check on return
+
+With no section, or every key at its default, nothing happens by itself.
+
+```toml
+[delegation]
+propose = false          # true: a sync raises a delegation-proposed item, once per leave period
+propose_days = 14        # ... when the last working day before the leave is this many days away or fewer (1 to 90)
+return_check = false     # true: the check on your return (below)
+# Who may be proposed, in order of preference: whoever is in for most of your leave is recommended, a tie going to the
+# one listed first. name: as People First's delegate search finds them; email: their free/busy says if they're in.
+candidates = [
+  { name = "Sam Example", email = "sam.example@example.com" },
+]
+# Proposed last (your manager, say): recommended only when no candidate is in for more than half of the leave.
+fallback = [ { name = "Pat Example", email = "pat.example@example.com" } ]
+
+[leave]                  # what counts as your own leave: the shared rules (CalendarDays), as out-of-office and
+min_working_days = 5     # meeting-preps use them; a base's [leave] fills in when this section is here (even empty)
+```
+
+**The proposal** (`propose = true`, and `delegate propose` by hand):
+
+- **Your leave** is read from your calendar by the shared `[leave]` rules: your own entries (no one invited) whose
+  subject matches `subjects` (or that carry a `categories` category) covering `min_hours` of a day; a half day counts
+  0.5; weekends and bank holidays join a run but aren't days needing cover. A run of at least `min_working_days`
+  weekdays is a leave period, as meeting-preps' before-you-go pack finds it. The team's entries this tool writes are
+  never yours.
+- **Who's in**: each candidate's free/busy (Graph `getSchedule`, the one POST the calendar's read-only fence lets
+  through: out of office covering `min_hours` of the day, half for half that, or a private entry over the whole day),
+  and their leave in People First where it lets you see it (it shows only your own reporting line; for anyone else the
+  listing is refused, which is fine). Only status, privacy and times are read, never subjects.
+- **Someone People First's delegate search can't find is listed, with why, and never recommended.** An unreadable
+  calendar is said and ranked after those that are known.
+- **Until** is the day you're back: People First ends it then whether its end date is inclusive or not, and the check on
+  your return switches it off if it's still on.
+- The item (`delegation-proposed`) has `start`, `end`, `until`, `delegate`, `cover` (each person's days in),
+  `waiting` (requests already waiting for you: approve them before you go, or they're the delegate's) and `command`
+  (`delegate set "..." --until ... --yes`, for you to run on your last day in). Raised once per leave period, never on
+  a dry run, and not while delegation is already on.
+
+**The check on return** (`return_check = true`), each sync on or after the end date of a delegation
+calendar-team-leave-sync set:
+
+- **Still on to the same person: switched off** (an automatic write: held while paused, and the first sync after the
+  pause does it; on a dry run, reported as `would_clear`). Unconfirmed: `delegation-unconfirmed`. Refused:
+  `delegation-not-off` ("switch it off in People First"), once a day.
+- **On to someone else** (you changed it in People First): left alone, and raised as `delegation-not-off`.
+- **Then, once**, `delegation-approved`: what the delegate changed in your team's leave since it was set (`changes`:
+  "Sam Example approved Alex Example annual leave 20/11 (05/11)"), if anything. Only the types in `[types]` and
+  `[approvals]`, by name and dates.
+
+**Not yet tried with People First** (the first supervised use settles them): the PUT itself (verb, body and date
+format, as read from the web app); whether the end date is inclusive; whether requests already waiting move to the
+delegate; whether you still get them too; whether the delegate is told; and how much of an absence the delegate sees.
+
 ## People First's daily email: `digest`
 
 People First emails a daily "Today's notifications" digest, and once calendar-team-leave-sync reads leave requests itself, a digest
@@ -430,6 +543,15 @@ First id) and `cover` (who's in each working day, as `2026-12-01: Sam Example; 2
 | `approval-needed` | `...: needs your decision (it leaves nobody in on 02/12)` |
 | `approval-unconfirmed` | `...: approval sent, not confirmed yet` |
 
+**And for delegation** (1.18.0; see "Delegating your approvals"):
+
+| Type | Title |
+|---|---|
+| `delegation-proposed` | `Leave 23/11 to 27/11: delegate your approvals to Sam Example until 30/11?` |
+| `delegation-unconfirmed` | `Delegating your approvals to Sam Example until 30/11 wasn't confirmed; check People First (it isn't sent again)` |
+| `delegation-not-off` | `Delegation to Sam Example is still on after 30/11: switching it off failed (...)`, or one set outside the tool |
+| `delegation-approved` | `While you were away your delegate made 2 changes to your team's leave` |
+
 - **The same item twice is kept once**, so a change reported again doesn't queue it again.
 - **The items name people and dates**, so keep the queue file out of any repo. The log only counts them.
 - Writes take a lock between processes and replace the file atomically. If the queue can't be written, the log says
@@ -532,6 +654,13 @@ time_zone = "Europe/London"       # default: the top-level time_zone (from a bas
 [approvals]                       # see "Leave approvals"; no section: off
 act = false
 
+[delegation]                      # see "Delegating your approvals"; no section: nothing by itself
+propose = false
+return_check = false
+
+[leave]                           # your own leave, the shared rules; with this section a base's [leave] fills in
+min_working_days = 5
+
 [leave_left]                      # see "How much leave is left"; these are the defaults
 flag_from = "10-01"
 flag_days = 5
@@ -543,7 +672,7 @@ file = "%LOCALAPPDATA%/my-tools/review.json"
 source = "calendar-team-leave-sync"
 ```
 
-**Microsoft permissions:** `Calendars.ReadWrite` (delegated), signed in as Microsoft's own Graph
+**Microsoft permissions:** `Calendars.ReadWrite` (delegated; it also covers colleagues' free/busy for a delegation proposal), signed in as Microsoft's own Graph
 Command Line Tools app unless you set your own.
 
 ## Before sharing it
@@ -566,6 +695,8 @@ convention `pause_file = "%EA_LOCAL%/pause.json"`) afresh before each calendar e
 | A calendar entry added, changed, adopted or removed by `sync` (the task, or the same rules by hand) | `auto` | Held: not written | Held |
 | An approval by the rules in `sync` (`act = true`) | `auto` | Held: the request is left with you | Held: the same |
 | `approve ID --yes` | `hand` | Goes, with one line saying so | Refused, exit 2, nothing sent |
+| `delegate set ... --yes`, `delegate clear --yes` | `hand` | Goes, with one line saying so | Refused, exit 2, nothing sent |
+| The check on return switching off a delegation it set (`return_check`) | `auto` | Held: the first sync after the pause does it | Held |
 
 - **Calendar entries are re-derived.** Each held entry is logged (`leave entry: held, nothing sent (paused (all) since
   ...; by auto)`) and taken out of the run's report, so the console, the after-run hook and `[review]` see only what
@@ -580,8 +711,8 @@ convention `pause_file = "%EA_LOCAL%/pause.json"`) afresh before each calendar e
 - **`approve ID` without `--yes`** says what the pause means for `--yes`. After an approval by hand while syncs are
   paused, the sync task isn't started: "It goes into your calendar at the next sync (calendar writes are paused: the
   first sync after the pause puts it in)".
-- **No outbound guard**: an approval carries no text (People First takes no reason), and the calendar entries are
-  your own.
+- **No outbound guard**: an approval and the delegation setting carry no text (People First takes no reason), and the
+  calendar entries are your own.
 - **`calendar-team-leave-sync capabilities`** prints `pause`, one capability a line, for right-hand's `pause status`.
 
 ## Writes, and dry runs
@@ -597,6 +728,7 @@ for one absence would be tidied). Rewrites (PATCH) and removals (DELETE) do retr
 rewrite touches only your own entry, which has no attendees, so a second try notifies nobody, and a removal that
 finds the entry already gone counts as done. Nor is an approval ever sent twice. In journal mode an approval is
 recorded as `POST people-first:/hrm/absences/approved?...`, and nothing about approvals is recorded or notified.
+Nor is a change to the delegation setting (1.18.0): one PUT, read back, and an unconfirmed one is raised, never resent.
 
 ## Building
 
