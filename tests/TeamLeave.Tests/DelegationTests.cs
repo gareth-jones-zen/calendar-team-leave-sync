@@ -915,6 +915,25 @@ public sealed class DelegateCliTests
     }
 
     [Fact]
+    public void one_of_your_team_is_never_a_delegate()
+    {
+        var pf = new DelegationFake();
+        pf.Directory.Add(DelegationFake.Someone(Jordan.Id, "Jordan", "Jordan", "Lee", "Developer"));
+        var (code, _, error) = Cli(Settings(), pf, "delegate", "set", "Jordan Lee", "--until", "2026-11-30", "--yes");
+        Assert.Equal(2, code);
+        Assert.Contains("Jordan Lee is one of your team", error);
+        Assert.Empty(pf.Puts);
+        Assert.Equal(2, Cli(Settings(), pf, "delegate", "set", "Jordan Lee", "--until", "2026-11-30").Code);
+
+        var c = Settings("[delegation]\ncandidates = [ { name = \"Jordan Lee\", email = \"jordan@example.com\" }, { name = \"Sam Rivers\", email = \"sam@example.com\" } ]\n");
+        var graph = new ProposalGraph();
+        graph.Own.Add(ProposalGraph.Entry("Annual leave", "2026-12-07", "2026-12-12"));
+        var output = Cli(c, pf, graph, "delegate", "propose").Out;
+        Assert.Contains("one of your team, so never a delegate", output);
+        Assert.Contains("delegate set \"Sam Rivers\"", output);
+    }
+
+    [Fact]
     public void journal_mode_sends_and_records_nothing()
     {
         var c = Settings();

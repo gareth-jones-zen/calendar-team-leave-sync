@@ -225,6 +225,11 @@ public static partial class Delegation
         return (null, $"{Py.ReprString(name)} could be any of {(exact.Count > 0 ? exact.Count : found.Count)} people ({listed}): give their full name as People First shows it");
     }
 
+    /// <summary>Whether someone is one of your team (to [people_first] depth): never a delegate, as they'd approve and
+    /// see their colleagues' leave.</summary>
+    public static bool IsReport(Config config, IPeopleFirstApi api, string personId) =>
+        Leave.Team(config, api).Any(p => p.Id == personId);
+
     /// <summary>A delegate's name from their id: the setting's own annotation if it names them, else their People First
     /// record (/hrm/peopleextended/{id}, which People First lets anyone read for the name). Null if neither answers.</summary>
     public static string? NameById(IPeopleFirstApi api, string personId, JsonNode? reply = null)

@@ -245,9 +245,12 @@ public static class Proposals
             busy = new(StringComparer.OrdinalIgnoreCase);
         }
         var covers = new List<CandidateCover>();
+        var team = Leave.Team(config, api).Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
         foreach (var (candidate, fallback) in people)
         {
             var (person, why) = Delegation.Resolve(api, me, candidate.Name);
+            if (person is not null && team.Contains(person.PersonId))
+                (person, why) = (null, "one of your team, so never a delegate");
             var notes = new List<string>();
             if (person is null)
                 notes.Add($"can't be chosen: {why}");

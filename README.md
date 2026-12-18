@@ -314,7 +314,7 @@ Only an end date can be set.
 | `delegate search NAME [--json]` | Who People First's delegate search offers for a name (only these can be chosen). Reads only |
 | `delegate propose [--from DATE] [--json]` | Your next leave of at least `[leave] min_working_days` in the next 90 days (or the one holding `DATE`), who of `[delegation]`'s candidates is in for how much of it, who to delegate to and until when, what's already waiting for your approval, and the command that sets it. Reads only |
 | `delegate set NAME --until DATE` | A preview: who, until when, and what's on now. Changes nothing |
-| `delegate set NAME --until DATE --yes` | Delegates to `NAME` (exactly one person in People First's search: a full name as People First shows it, known-as or formal) until `DATE` |
+| `delegate set NAME --until DATE --yes` | Delegates to `NAME` (exactly one person in People First's search: a full name as People First shows it, known-as or formal) until `DATE`. **Never one of your team** (to `depth`): a delegate approves, and sees, their colleagues' leave, so it's refused (and a candidate who is one is never proposed) |
 | `delegate clear [--yes]` | Switches it off (a preview without `--yes`) |
 | `delegate approved --since DATE [--json]` | What a delegate changed in your team's leave since `DATE` (each absence's history marks a delegate's changes with `isDelegate`). Reads only |
 

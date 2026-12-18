@@ -92,7 +92,7 @@ internal static class DelegateCli
                 return 0;
             }
             // The previews: everything set or clear --yes would check, and nothing sent or recorded.
-            var (target, until, problem) = Target(args, fenced, today);
+            var (target, until, problem) = Target(config, args, fenced, today);
             if (problem is not null)
             {
                 Cli.Print(host.Err, problem);
@@ -159,7 +159,7 @@ internal static class DelegateCli
     }
 
     /// <summary>Who and until when a set or clear asks for, checked: (null, null) for clear; or a problem to print.</summary>
-    private static (Candidate? Target, DateOnly? Until, string? Problem) Target(Cli.Args args, IPeopleFirstApi fenced, DateOnly today)
+    private static (Candidate? Target, DateOnly? Until, string? Problem) Target(Config config, Cli.Args args, IPeopleFirstApi fenced, DateOnly today)
     {
         if (args.Action == "clear")
             return (null, null, null);
@@ -167,7 +167,11 @@ internal static class DelegateCli
         if (until < today)
             return (null, null, $"--until {args.Until} is in the past: People First would end it at once.");
         var (person, why) = Delegation.Resolve(fenced, fenced.Me(), args.Target!);
-        return person is null ? (null, null, Capital(why) + ".") : (person, until, null);
+        if (person is null)
+            return (null, null, Capital(why) + ".");
+        return Delegation.IsReport(config, fenced, person.PersonId)
+            ? (null, null, $"{person.Name} is one of your team: a delegate approves, and sees, their colleagues' leave, so it's a manager or a peer, never one of your reports.")
+            : (person, until, null);
     }
 
     /// <summary>What set or clear would do, as lines: nothing to do, a refusal (a delegation it didn't set, without
@@ -215,7 +219,7 @@ internal static class DelegateCli
         try
         {
             var fenced = new ReadOnlyPeopleFirst(api);
-            var (target, until, problem) = Target(args, fenced, today);
+            var (target, until, problem) = Target(config, args, fenced, today);
             if (problem is not null)
             {
                 Cli.Print(host.Err, problem);
